@@ -153,6 +153,16 @@ from .gpx import GpxError, parse_gpx
 from .models import Trip
 from .stage import effective_stage
 from .ratelimit import allow
+from .tools import (
+    GenerationError,
+    ItineraryBrief,
+    ToolsUnavailable,
+    TripBrief,
+    gate_status,
+    install_payment_gate,
+    run_itinerary,
+    run_trip,
+)
 from .pdf import render_booklet_pdf
 from .tricount import TriCountError, fetch_snapshot
 from .store import get_trip_by_id as get_trip_by_id_store
@@ -3616,6 +3626,42 @@ def strava_trip_import(
     )
     trip: Trip = payload.pop("trip")  # the re-read document, merged flat below
     return {**_public_trip(trip, my_role=actor["role"]), **payload}
+
+
+# --- Paid agent tools (#477) — x402-gated, markdown-first --------------------
+# NEW paths on purpose: the public trip routes stay anonymous and free, and the
+# x402 middleware below protects only these two. The gate is fail-closed — with
+# X402_PAY_TO unset install_payment_gate() does nothing and the handlers answer
+# 503, so no configuration serves the tools for free.
+@app.get("/api/tools/status", tags=["tools"])
+def tools_status() -> dict[str, Any]:
+    """Read-only readiness of the paid tools (no secrets, no prices hidden)."""
+    return gate_status()
+
+
+@app.post("/api/tools/itinerary", tags=["tools"])
+def tools_itinerary(brief: ItineraryBrief, request: Request) -> dict[str, Any]:
+    """Cheap tier: brief -> day-grouped POI itinerary in markdown (no dates)."""
+    try:
+        return run_itinerary(brief, request)
+    except ToolsUnavailable as exc:
+        raise HTTPException(status_code=503, detail=f"tools not configured: {exc}") from exc
+    except GenerationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.post("/api/tools/trip", tags=["tools"])
+def tools_trip(brief: TripBrief, request: Request) -> dict[str, Any]:
+    """Expensive tier: dated brief -> day/block plan + markdown."""
+    try:
+        return run_trip(brief, request)
+    except ToolsUnavailable as exc:
+        raise HTTPException(status_code=503, detail=f"tools not configured: {exc}") from exc
+    except GenerationError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+install_payment_gate(app)
 
 
 # Built SPA with history-mode fallback
