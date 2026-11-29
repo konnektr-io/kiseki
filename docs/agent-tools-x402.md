@@ -1,7 +1,9 @@
 # Paid agent tools (x402) — `POST /api/tools/itinerary` and `/api/tools/trip`
 
-Status: **implemented, not yet enabled in production** (no payTo / model credential
-in the deployment). Issue: [#477](https://github.com/konnektr-io/kiseki/issues/477).
+Status: **enabled in production** — `payTo` and the model credential are configured and
+both routes answer `402` with a payable offer. Verify keylessly, never from this page:
+`GET /api/tools/status` returns readiness, network and the live prices.
+[#477](https://github.com/konnektr-io/kiseki/issues/477) is history (the build), not status.
 
 Kiseki already has an agent surface for *humans* ([#421](https://github.com/konnektr-io/kiseki/issues/421):
 MCP, the human's own credential). These two routes are the other front door: for
@@ -33,13 +35,21 @@ Cheap tier request:
 
 Expensive tier request: the same plus `"start_date": "2027-02-15"` (`days` required).
 
-Both respond with:
+Cheap tier response (`$0.50`, place lookups capped at 8):
 
 ```json
-{"markdown": "# ...", "meta": {"tool": "...", "model": "...", "generated_at": "...",
- "days": 4, "places": 14, "place_lookups": 12, "payment": {"scheme": "exact",
- "network": "eip155:84532", "price": "$0.10"}, "attribution": {...}}}
+{"markdown": "# ...", "meta": {"tool": "itinerary", "model": "hy4-flash-free",
+ "generated_at": "...", "days": 4, "places": 14, "place_lookups": 8,
+ "payment": {"scheme": "exact", "network": "eip155:8453", "price": "$0.50"},
+ "attribution": {...}}}
 ```
+
+The expensive tier returns the same `meta` shape with `"tool": "trip"`, `"price": "$2.00"`,
+`"place_lookups"` up to 12, an extra `"start_date"`, and a top-level `plan`.
+
+> This page is the explanation; `GET /api/tools/status` is authoritative. The network,
+> the `payTo` and the prices are whatever the live challenge advertises (`PAYMENT-REQUIRED`
+> on an unpaid `POST`), and the JSON above is illustrative — copy the offer, not the example.
 
 `/api/tools/trip` additionally returns `plan` (title, summary, start_date, timezone,
 days[date, title, blocks[kind, title, text, place]], todos). `plan` is **not** a
@@ -144,6 +154,8 @@ model, not the chat relay.
 
 ## Not in this change
 
-* Enabling it in production (needs `X402_PAY_TO`, a facilitator and the model key).
 * Persisting a generated trip, claim tokens, or any per-buyer record.
 * A discovery/listing entry (x402 Bazaar metadata) beyond the route descriptions.
+
+(Selling the tools *is* live — the `402`/`PAYMENT-REQUIRED` offer is what a buyer sees on
+`kiseki.konnektr.io` today; only the two items above remain out of scope.)
