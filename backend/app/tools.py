@@ -49,6 +49,7 @@ from pydantic import BaseModel, Field
 
 from . import places
 from .config import (
+    PUBLIC_BASE_URL,
     TOOLS_LOOKUPS_ITINERARY,
     TOOLS_LOOKUPS_TRIP,
     TOOLS_MAX_PLACE_LOOKUPS,
@@ -88,6 +89,19 @@ ATTRIBUTION = {
         "returned. Verify opening hours and access before travelling."
     ),
 }
+
+
+def public_resource(path: str) -> str:
+    """The absolute URL a buyer sees, advertised in the 402 challenge.
+
+    The request arrives over plain HTTP from Envoy, so deriving the resource
+    from ``request.url`` advertises ``http://kiseki.konnektr.io/...`` while the
+    buyer called ``https://``. The x402 challenge is signed over these
+    requirements, so a wrong scheme is not cosmetic — it is a mismatched offer.
+    Pin it to the configured public origin instead (2026-11-29, reported by
+    Tallow after reading the live PAYMENT-REQUIRED bytes).
+    """
+    return f"{PUBLIC_BASE_URL}{path}"
 
 
 class ToolsUnavailable(RuntimeError):
@@ -722,6 +736,7 @@ def install_payment_gate(app) -> bool:
                     pay_to=X402_PAY_TO,
                 )
             ],
+            resource=public_resource(ROUTE_ITINERARY),
             description=(
                 "Kiseki itinerary: a prompt/region -> markdown itinerary with "
                 "real places, no dates and no todos."
@@ -739,6 +754,7 @@ def install_payment_gate(app) -> bool:
                     pay_to=X402_PAY_TO,
                 )
             ],
+            resource=public_resource(ROUTE_TRIP),
             description=(
                 "Kiseki trip: a brief with dates -> full day/block plan plus "
                 "markdown (dates, places, pre-trip todos)."
