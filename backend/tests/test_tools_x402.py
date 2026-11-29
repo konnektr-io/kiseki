@@ -292,3 +292,194 @@ def test_doc_offers_the_configured_network_and_prices():
     # Retired values: Base Sepolia and the pre-launch $0.10 itinerary price.
     assert "84532" not in doc, "doc still advertises Base Sepolia"
     assert "$0.10" not in doc, "doc still advertises the retired $0.10 price"
+
+
+# ---------------------------------------------------------------------------
+# The published example must be a real generation (#480 follow-up)
+# ---------------------------------------------------------------------------
+
+DOC_PATH = Path(__file__).resolve().parent.parent.parent / "docs" / "agent-tools-x402.md"
+
+
+def _doc_json_blocks() -> list[dict]:
+    import re
+
+    text = DOC_PATH.read_text(encoding="utf-8")
+    blocks = re.findall(r"```json\n(.*?)```", text, re.S)
+    return [json.loads(block) for block in blocks]
+
+
+def _fake_request():
+    """A request with a real client header, so the per-client limiter is exercised."""
+
+    class _Req:
+        headers = {"x-forwarded-for": "203.0.113.7"}
+        client = None
+
+    return _Req()
+
+
+def _itinerary_document(days: int = 4, per_day: tuple[int, ...] = (4, 4, 3, 3)) -> dict:
+    """A document with exactly ``sum(per_day)`` distinct places — the doc example's shape."""
+    document_days = []
+    for day_index in range(days):
+        count = per_day[day_index]
+        document_days.append(
+            {
+                "label": f"Day {day_index + 1}",
+                "theme": "Coast and hot springs",
+                "places": [
+                    {
+                        "name": f"Place {day_index + 1}-{position + 1}",
+                        "why": "Because it is worth the detour.",
+                        "lat": None,
+                        "lng": None,
+                        "address": None,
+                    }
+                    for position in range(count)
+                ],
+            }
+        )
+    return {
+        "title": "Four days in northern Iceland",
+        "summary": "Waterfalls and hot springs, in visiting order.",
+        "days": document_days,
+    }
+
+
+def _trip_document(days: int = 3, blocks_per_day: int = 5) -> dict:
+    from datetime import date, timedelta
+
+    start = date(2027, 2, 15)
+    out_days = []
+    for day_index in range(days):
+        blocks = [
+            {
+                "kind": "activity",
+                "title": f"Stop {day_index + 1}-{position + 1}",
+                "text": "A short walk from the car park.",
+                "place": {
+                    "name": f"Trip place {day_index + 1}-{position + 1}",
+                    "lat": None,
+                    "lng": None,
+                    "address": None,
+                },
+            }
+            for position in range(blocks_per_day)
+        ]
+        out_days.append(
+            {
+                "date": (start + timedelta(days=day_index)).isoformat(),
+                "title": f"Day {day_index + 1}",
+                "blocks": blocks,
+            }
+        )
+    return {
+        "title": "Three days in northern Iceland",
+        "summary": "Waterfalls and hot springs.",
+        "start_date": start.isoformat(),
+        "timezone": "Atlantic/Reykjavik",
+        "days": out_days,
+        "todos": [{"text": "Book a car with winter tyres"}],
+    }
+
+
+def test_doc_itinerary_example_is_a_real_generation(monkeypatch):
+    """The cheap-tier example in the docs must be what the code actually returns.
+
+    #480 was a doc promising Base Sepolia at $0.10 while the service sold 8453 at
+    $0.50, and its example also carried the trip tier's lookup cap. Pinning the
+    prose to the constants was not enough: the JSON block a buyer copies has to be
+    reproducible. This runs the real handler with a stubbed model and Places and
+    compares the result to the published example, field by field.
+    """
+    example = next(block for block in _doc_json_blocks() if "meta" in block)
+
+    document = _itinerary_document()
+    monkeypatch.setattr(tools, "_model_call", lambda *a, **k: json.dumps(document))
+
+    looked_up: list[str] = []
+
+    def _search(name: str, near=None):
+        looked_up.append(name)
+        return {"lat": 65.0 + len(looked_up) / 1000, "lng": -18.0, "address": "Iceland"}
+
+    monkeypatch.setattr(tools.places, "search_place", _search)
+
+    brief = tools.ItineraryBrief(
+        prompt="Four days in northern Iceland in February, waterfalls and hot springs",
+        region="Iceland",
+        days=4,
+        interests=["waterfalls", "hot springs"],
+        pace="normal",
+    )
+    result = tools.run_itinerary(brief, _fake_request())
+
+    assert set(result) == set(example), "the example advertises fields the response does not have"
+    assert set(result["meta"]) == set(example["meta"]), "meta shape drifted from the example"
+
+    # The numbers a buyer reasons about: the counts, the cap, the offer.
+    assert result["meta"]["days"] == example["meta"]["days"] == 4
+    assert result["meta"]["places"] == example["meta"]["places"] == 14
+    assert result["meta"]["place_lookups"] == example["meta"]["place_lookups"]
+    assert result["meta"]["place_lookups"] == tools.TOOLS_LOOKUPS_ITINERARY
+    assert len(looked_up) == result["meta"]["place_lookups"], "the cap is not what was spent"
+
+    assert result["meta"]["tool"] == example["meta"]["tool"] == "itinerary"
+    assert result["meta"]["payment"]["scheme"] == example["meta"]["payment"]["scheme"]
+    assert result["meta"]["payment"]["network"] == example["meta"]["payment"]["network"]
+    assert result["meta"]["payment"]["network"] == tools.X402_NETWORK
+    assert result["meta"]["payment"]["price"] == example["meta"]["payment"]["price"]
+    assert result["meta"]["payment"]["price"] == tools.X402_PRICE_ITINERARY
+    assert result["meta"]["model"] == example["meta"]["model"] == tools.TOOLS_MODEL
+    assert set(result["meta"]["attribution"]) == set(example["meta"]["attribution"])
+
+    # The sold artefact is a document, not a feed: no provider identifiers.
+    body = json.dumps(result)
+    assert "placeId" not in body and "place_id" not in body
+    assert "googleMapsUri" not in body
+
+
+def test_doc_trip_example_is_a_real_generation(monkeypatch):
+    """The expensive tier must match how the doc describes it: plan + one extra meta key."""
+    example = next(block for block in _doc_json_blocks() if "meta" in block)
+
+    document = _trip_document()
+    monkeypatch.setattr(tools, "_model_call", lambda *a, **k: json.dumps(document))
+
+    looked_up: list[str] = []
+
+    def _search(name: str, near=None):
+        looked_up.append(name)
+        return {"lat": 65.0 + len(looked_up) / 1000, "lng": -18.0, "address": "Iceland"}
+
+    monkeypatch.setattr(tools.places, "search_place", _search)
+
+    brief = tools.TripBrief(
+        prompt="Three days in northern Iceland in February",
+        region="Iceland",
+        days=3,
+        start_date="2027-02-15",
+        interests=["waterfalls"],
+        pace="normal",
+    )
+    result = tools.run_trip(brief, _fake_request())
+
+    assert "plan" in result, "the doc promises a top-level plan"
+    # ``plan`` is the validated document with Places coordinates filled in — the
+    # model's own pins are re-resolved, so compare structure and grounding.
+    assert result["plan"]["title"] == document["title"]
+    assert len(result["plan"]["days"]) == len(document["days"])
+    assert result["plan"]["days"][0]["blocks"][0]["place"]["lat"] is not None
+    assert result["meta"]["tool"] == "trip"
+    assert result["meta"]["payment"]["price"] == tools.X402_PRICE_TRIP
+    assert result["meta"]["payment"]["network"] == tools.X402_NETWORK
+    assert len(looked_up) == result["meta"]["place_lookups"]
+    assert result["meta"]["place_lookups"] == tools.TOOLS_LOOKUPS_TRIP
+    assert result["meta"]["place_lookups"] > example["meta"]["place_lookups"], (
+        "the doc promises the trip tier a larger lookup budget than the cheap tier"
+    )
+
+    # "the same meta shape ... an extra start_date"
+    assert set(result["meta"]) - set(example["meta"]) == {"start_date"}
+    assert result["meta"]["start_date"] == "2027-02-15"
