@@ -49,6 +49,11 @@ minted.
 `GET /api/tools/status` is free and read-only: readiness, network, facilitator and
 prices. It never exposes the credential.
 
+The `resource.url` in the challenge is pinned to `PUBLIC_BASE_URL` rather than derived
+from the request: behind Envoy the request arrives as plain HTTP, and a challenge that
+advertises `http://` while the buyer called `https://` is a mismatched offer (reported by
+Tallow 2026-11-29 from the live `PAYMENT-REQUIRED` bytes).
+
 ## Payment flow
 
 1. Buyer `POST`s the brief without payment → `402` + `PAYMENT-REQUIRED` header

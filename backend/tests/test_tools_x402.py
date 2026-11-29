@@ -113,6 +113,13 @@ def _stub_model(monkeypatch, document: dict) -> None:
     monkeypatch.setattr(tools, "_model_call", lambda *a, **k: json.dumps(document))
 
 
+def test_public_resource_is_https():
+    """The challenge must advertise the public origin, not the internal scheme."""
+    assert tools.public_resource(tools.ROUTE_ITINERARY).startswith("https://")
+    assert tools.public_resource(tools.ROUTE_TRIP) == tools.PUBLIC_BASE_URL + tools.ROUTE_TRIP
+    assert "http://" not in tools.public_resource(tools.ROUTE_TRIP).replace("https://", "")
+
+
 def test_status_reports_readiness():
     body = client.get("/api/tools/status").json()
     assert body["ready"] is True
