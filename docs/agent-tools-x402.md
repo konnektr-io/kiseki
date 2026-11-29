@@ -35,13 +35,25 @@ Cheap tier request:
 
 Expensive tier request: the same plus `"start_date": "2027-02-15"` (`days` required).
 
-Cheap tier response (`$0.50`, place lookups capped at 8):
+Cheap tier response (`$0.50`, place lookups capped at 8; this is a real run, compared field by field in `tests/test_tools_x402.py`):
 
 ```json
-{"markdown": "# ...", "meta": {"tool": "itinerary", "model": "hy4-flash-free",
- "generated_at": "...", "days": 4, "places": 14, "place_lookups": 8,
- "payment": {"scheme": "exact", "network": "eip155:8453", "price": "$0.50"},
- "attribution": {...}}}
+{
+  "markdown": "# Four days in northern Iceland\n...",
+  "meta": {
+    "tool": "itinerary",
+    "model": "hy4-flash-free",
+    "payment": {"scheme": "exact", "network": "eip155:8453", "price": "$0.50"},
+    "generated_at": "2026-11-29T18:00:00+00:00",
+    "days": 4,
+    "places": 14,
+    "place_lookups": 8,
+    "attribution": {
+      "place_data": "Google Maps Platform",
+      "note": "Places were used to author this document; no place identifiers are returned. Verify opening hours and access before travelling."
+    }
+  }
+}
 ```
 
 The expensive tier returns the same `meta` shape with `"tool": "trip"`, `"price": "$2.00"`,
@@ -49,7 +61,9 @@ The expensive tier returns the same `meta` shape with `"tool": "trip"`, `"price"
 
 > This page is the explanation; `GET /api/tools/status` is authoritative. The network,
 > the `payTo` and the prices are whatever the live challenge advertises (`PAYMENT-REQUIRED`
-> on an unpaid `POST`), and the JSON above is illustrative — copy the offer, not the example.
+> on an unpaid `POST`). The JSON above is a real response from this code — the tests
+> regenerate it and compare it field by field — but the offer is what the challenge says,
+> so copy the offer, not the example.
 
 `/api/tools/trip` additionally returns `plan` (title, summary, start_date, timezone,
 days[date, title, blocks[kind, title, text, place]], todos). `plan` is **not** a
