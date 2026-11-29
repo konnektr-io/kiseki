@@ -17,6 +17,7 @@ tools sellable:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -270,3 +271,24 @@ def test_brief_is_validated():
     assert (
         client.post("/api/tools/itinerary", json={**BRIEF, "days": 99}).status_code == 422
     )
+
+
+def test_doc_offers_the_configured_network_and_prices():
+    """`docs/agent-tools-x402.md` must not drift from the constants the gate uses (#480).
+
+    The page is what a buyer copies, so a stale ``network`` or ``price`` inside its
+    example is worse than stale prose: it produces a payment offer for the wrong chain
+    at the wrong amount. Pin the doc to the same constants the challenge is built from,
+    and keep the retired values out.
+    """
+    doc = (
+        Path(__file__).resolve().parent.parent.parent / "docs" / "agent-tools-x402.md"
+    ).read_text(encoding="utf-8")
+
+    assert tools.X402_NETWORK in doc, f"doc omits the configured network {tools.X402_NETWORK}"
+    assert tools.X402_PRICE_ITINERARY in doc, "doc omits the configured itinerary price"
+    assert tools.X402_PRICE_TRIP in doc, "doc omits the configured trip price"
+
+    # Retired values: Base Sepolia and the pre-launch $0.10 itinerary price.
+    assert "84532" not in doc, "doc still advertises Base Sepolia"
+    assert "$0.10" not in doc, "doc still advertises the retired $0.10 price"
