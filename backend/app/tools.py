@@ -31,7 +31,9 @@ Licence rules (Niko, 2026-11-29 — docs/agent-tools-x402.md):
 The value of these tools is not the model: it is the grounding (real places,
 real coordinates) plus the validator, which rejects invented or non-consecutive
 plans. A free model is therefore an acceptable generator — it proposes, Kiseki
-checks.
+checks. The default (hy4-flash-free) is a reasoning model: it needs a large
+max_tokens budget or it spends the whole allowance thinking and returns an empty
+answer (measured 2026-11-29), which is why the budgets below are generous.
 """
 
 from __future__ import annotations
@@ -47,11 +49,18 @@ from pydantic import BaseModel, Field
 
 from . import places
 from .config import (
+    TOOLS_LOOKUPS_ITINERARY,
+    TOOLS_LOOKUPS_TRIP,
     TOOLS_MAX_PLACE_LOOKUPS,
+    TOOLS_MAX_TOKENS_ITINERARY,
+    TOOLS_MAX_TOKENS_TRIP,
     TOOLS_MODEL,
     TOOLS_MODEL_KEY,
     TOOLS_MODEL_TIMEOUT,
     TOOLS_MODEL_URL,
+    X402_CDP_KEY_FILE,
+    X402_CDP_KEY_ID,
+    X402_CDP_PRIVATE_KEY,
     X402_FACILITATOR_TOKEN,
     X402_FACILITATOR_URL,
     X402_NETWORK,
@@ -121,9 +130,16 @@ class TripBrief(BriefFields):
 # ---------------------------------------------------------------------------
 
 
+#: Set only by :func:`install_payment_gate`. A configured payTo that failed to
+#: install (bad facilitator, missing CDP key) must NOT leave the routes free —
+#: indistinguishable from "off" is exactly the fail-open this guards against.
+_GATE_INSTALLED = False
+_GATE_ERROR: str | None = None
+
+
 def tools_ready() -> bool:
-    """True when both generation and payment are configured (fail-closed)."""
-    return bool(TOOLS_MODEL_KEY and X402_PAY_TO)
+    """True only when the gate is actually installed and a model is configured."""
+    return bool(TOOLS_MODEL_KEY and _GATE_INSTALLED)
 
 
 def _require_ready() -> None:
@@ -131,6 +147,10 @@ def _require_ready() -> None:
         raise ToolsUnavailable("model credential is not configured")
     if not X402_PAY_TO:
         raise ToolsUnavailable("payment gate is not configured")
+    if not _GATE_INSTALLED:
+        raise ToolsUnavailable(
+            "payment gate failed to install" + (f": {_GATE_ERROR}" if _GATE_ERROR else "")
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +452,7 @@ def _iter_places(document: dict[str, Any]):
                 yield block["place"]
 
 
-def _ground_places(document: dict[str, Any]) -> int:
+def _ground_places(document: dict[str, Any], *, cap: int | None = None) -> int:
     """Fill missing coordinates from Places, capped and never stored.
 
     Returns the number of lookups actually made. Deliberately keeps only
@@ -450,7 +470,7 @@ def _ground_places(document: dict[str, Any]) -> int:
         # Resolve even when the model offered coordinates: a model-written pin
         # is plausible prose, not a measurement, and a wrong pin is exactly the
         # defect this tool exists to prevent. The cap bounds provider spend.
-        if not name or key in resolved or lookups >= TOOLS_MAX_PLACE_LOOKUPS:
+        if not name or key in resolved or lookups >= (cap or TOOLS_MAX_PLACE_LOOKUPS):
             if lat is not None and lng is not None:
                 anchor = (lat, lng)
             continue
@@ -591,9 +611,9 @@ def run_itinerary(brief: ItineraryBrief, request: Request) -> dict[str, Any]:
     document, _ = _generate(
         prompt,
         lambda doc: validate_itinerary(doc, expect_days=brief.days),
-        max_tokens=2_400,
+        max_tokens=TOOLS_MAX_TOKENS_ITINERARY,
     )
-    lookups = _ground_places(document)
+    lookups = _ground_places(document, cap=TOOLS_LOOKUPS_ITINERARY)
     meta = _paywall_meta("itinerary", price=X402_PRICE_ITINERARY)
     meta.update(
         {
@@ -616,9 +636,9 @@ def run_trip(brief: TripBrief, request: Request) -> dict[str, Any]:
     document, _ = _generate(
         prompt,
         lambda doc: validate_trip(doc, brief=brief),
-        max_tokens=6_000,
+        max_tokens=TOOLS_MAX_TOKENS_TRIP,
     )
-    lookups = _ground_places(document)
+    lookups = _ground_places(document, cap=TOOLS_LOOKUPS_TRIP)
     meta = _paywall_meta("trip", price=X402_PRICE_TRIP)
     meta.update(
         {
@@ -653,10 +673,11 @@ def install_payment_gate(app) -> bool:
     the optional package still boots (and answers 503), instead of failing to
     start the whole app.
     """
+    global _GATE_ERROR, _GATE_INSTALLED
     if not X402_PAY_TO:
         return False
     try:
-        from x402.http import HTTPFacilitatorClient, PaymentOption
+        from x402.http import FacilitatorConfig, HTTPFacilitatorClient, PaymentOption
         from x402.http.middleware.fastapi import PaymentMiddlewareASGI
         from x402.http.types import RouteConfig
         from x402.mechanisms.evm.exact import ExactEvmServerScheme
@@ -664,13 +685,29 @@ def install_payment_gate(app) -> bool:
     except ImportError:  # pragma: no cover - deployment without the extra
         return False
 
-    # The dict form of FacilitatorConfig accepts `create_headers`, which is the
-    # supported hook for facilitators that authenticate (CDP). The token rides
-    # verify *and* settle through it; nothing is logged.
-    config: dict = {"url": X402_FACILITATOR_URL}
-    if X402_FACILITATOR_TOKEN:
+    # Auth: CDP (default) needs a per-request, path-bound JWT, so it is passed
+    # as an AuthProvider rather than a static header. A facilitator that takes a
+    # static bearer still works via X402_FACILITATOR_TOKEN.
+    import os as _os
+
+    auth_provider = None
+    # A default PATH is not a configured key: check that the file is really there.
+    has_cdp_key = _os.path.exists(X402_CDP_KEY_FILE) or bool(
+        X402_CDP_KEY_ID and X402_CDP_PRIVATE_KEY
+    )
+    if has_cdp_key:
+        try:
+            from .cdp_auth import CDPAuthProvider
+
+            auth_provider = CDPAuthProvider()
+        except Exception as exc:  # missing/invalid key -> stay closed
+            _GATE_ERROR = f"CDP key unusable ({type(exc).__name__})"
+            return False
+    config = FacilitatorConfig(url=X402_FACILITATOR_URL, auth_provider=auth_provider)
+    if auth_provider is None and X402_FACILITATOR_TOKEN:
         token = X402_FACILITATOR_TOKEN
-        config["create_headers"] = lambda: {"Authorization": f"Bearer {token}"}
+        config = {"url": X402_FACILITATOR_URL,
+                  "create_headers": lambda: {"Authorization": f"Bearer {token}"}}
     facilitator = HTTPFacilitatorClient(config)
     server = x402ResourceServer(facilitator)
     server.register(X402_NETWORK, ExactEvmServerScheme())
@@ -711,7 +748,12 @@ def install_payment_gate(app) -> bool:
             tags=["travel", "trip", "markdown"],
         ),
     }
-    app.add_middleware(PaymentMiddlewareASGI, routes=routes, server=server)
+    try:
+        app.add_middleware(PaymentMiddlewareASGI, routes=routes, server=server)
+    except Exception as exc:  # pragma: no cover - middleware/SDK failure
+        _GATE_ERROR = f"middleware rejected the routes ({type(exc).__name__})"
+        return False
+    _GATE_INSTALLED = True
     return True
 
 
@@ -721,7 +763,9 @@ def gate_status() -> dict[str, Any]:
         "ready": tools_ready(),
         "model": TOOLS_MODEL if TOOLS_MODEL_KEY else None,
         "payment": {
-            "configured": bool(X402_PAY_TO),
+            "configured": _GATE_INSTALLED,
+            "pay_to_set": bool(X402_PAY_TO),
+            "error": _GATE_ERROR,
             "network": X402_NETWORK,
             "facilitator": X402_FACILITATOR_URL,
             "prices": {"itinerary": X402_PRICE_ITINERARY, "trip": X402_PRICE_TRIP},

@@ -16,12 +16,12 @@ document instead of paper.
 
 | | `POST /api/tools/itinerary` | `POST /api/tools/trip` |
 |---|---|---|
-| Price (default) | `$0.10` | `$2.00` |
+| Price (default) | `$0.50` | `$2.00` |
 | Output | markdown: places grouped per day, in visiting order | markdown + `plan` (dated day/block structure) |
 | Calendar | none — grouping only | consecutive dates from `start_date` |
 | Admin | none | `todos` (pre-trip: permits, bookings, gear; ≤ 8) |
 | Model calls | 1 (+1 retry) | 1 (+1 retry) |
-| Places lookups | ≤ 12 | ≤ 12 |
+| Places lookups | ≤ 8 | ≤ 12 |
 
 Cheap tier request:
 
@@ -65,14 +65,14 @@ Config (all optional; **absent = closed**):
 | Variable | Default | Notes |
 |---|---|---|
 | `X402_PAY_TO` | *(unset)* | Unset ⇒ gate not installed and both routes answer 503 |
-| `X402_NETWORK` | `eip155:84532` | Base **Sepolia** on purpose: an accidental enable must not take real money. Production: `eip155:8453` |
-| `X402_FACILITATOR_URL` | `https://x402.org/facilitator` | Production: `https://api.cdp.coinbase.com/platform/v2/x402` |
-| `X402_FACILITATOR_TOKEN` | *(unset)* | Bearer for facilitators that authenticate (CDP) |
-| `X402_PRICE_ITINERARY` / `X402_PRICE_TRIP` | `$0.10` / `$2.00` | x402 money strings |
+| `X402_NETWORK` | `eip155:8453` | Base mainnet |
+| `X402_FACILITATOR_URL` | `https://facilitator.payai.network` | Public, no credential, verifies+settles on `eip155:8453`. CDP is the opt-in alternative (indexes Bazaar) and needs the key below |
+| `X402_CDP_KEY_FILE` | `/var/run/secrets/kiseki/cdp-key.json` | Mounted CDP Secret key; absent ⇒ CDP not used. Never committed |
+| `X402_PRICE_ITINERARY` / `X402_PRICE_TRIP` | `$0.50` / `$2.00` | x402 money strings |
 | `KISEKI_TOOLS_MODEL_KEY` | *(unset)* | Unset ⇒ 503 (no free path) |
-| `KISEKI_TOOLS_MODEL` | `glm-5.3-flash` | See below — **not** a reasoning model |
+| `KISEKI_TOOLS_MODEL` | `hy4-flash-free` | Reasoning model — large budget required (below) |
 | `KISEKI_TOOLS_MODEL_URL` | `https://opencode.ai/zen/go/v1` | OpenAI-compatible |
-| `KISEKI_TOOLS_MAX_PLACE_LOOKUPS` | `12` | Hard cap per call |
+| `KISEKI_TOOLS_LOOKUPS_ITINERARY` / `_TRIP` | `8` / `12` | Hard caps — these are the cost ceiling |
 
 **Fail-closed is the whole security model.** The routes are new paths; the existing
 public trip routes stay anonymous and free. If either the model credential or
@@ -85,15 +85,19 @@ Measured on OpenCode Go against this exact prompt (2026-11-29):
 
 | Model | Result |
 |---|---|
-| `hy4-flash-free` | **unusable**: consumed 2 400 / 2 400 and 8 000 / 8 000 tokens on hidden reasoning, `content` empty, `finish_reason=length` |
-| `deepseek-v4.1-flash` | truncated at 4 000 (309 chars of JSON, 3 930 reasoning tokens) |
-| `qwen3.8-flash` | works; 15 398 reasoning tokens, 135 s |
-| `mimo-v2.6-flash` | works; 5 679 chars, 93 s |
-| **`glm-5.3-flash`** | **works; 2 924 chars, 0 reasoning tokens, 18.5 s** |
+| `hy4-flash-free` @ 2 400 / 8 000 max_tokens | **empty answer** — the whole budget went to hidden reasoning, `finish_reason=length` |
+| `hy4-flash-free` @ 16 000 | works: 2 442 chars, 8 663 reasoning tokens, ~50 s |
+| `hy4-flash-free` @ 24 000 | works: full plan, ~72 s, 9–10k reasoning tokens |
+| `deepseek-v4.1-flash` @ 4 000 | truncated (309 chars, 3 930 reasoning tokens) |
+| `glm-5.3-flash` @ 4 000 | works, no reasoning, 18.5 s — but bills the plan |
 
-Hence the default. A reasoning-heavy model needs a much larger budget and buys
-nothing here: the value is Kiseki's validator, not the model's deliberation. The
-model is configuration, so swapping it needs no code change.
+So: **hy4-flash-free is fine — it just needs a large budget.** It is a reasoning
+model and spends 7–10k tokens thinking before it writes; at a small `max_tokens`
+the answer is silently empty. Budgets are therefore 24 000 (itinerary) and
+40 000 (trip), with a 180 s read timeout. One measured 16 000-budget run still
+burned the whole allowance and returned nothing, so the budget carries headroom
+and `_generate` retries once. The value is Kiseki's validator, not the model's
+deliberation; the model id is configuration.
 
 ## Licence rules (why the output looks like this)
 
@@ -119,12 +123,19 @@ and the failure is silent — the document is still a document.
 
 ## Cost and price
 
-Marginal cost is one model call plus ≤ 12 Places lookups. On the flat OpenCode Go
-plan the model is included; Places is the only variable cost (pennies per call at
-Text Search pricing). The prices are therefore **not** cost recovery — they are
-value and abuse protection. A full Kiseki *agent* run (the profile, 91–453 model
-calls) costs roughly $0.50–2.00 in tokens and must not be sold at a per-call price;
-that is why these endpoints call a single cheap model rather than the chat relay.
+Marginal cost is one model call plus the Places lookups:
+
+* model: `hy4-flash-free` on the flat OpenCode Go plan — **$0** marginal
+* Places API Text Search (Pro), which is the SKU this field mask bills:
+  **$32.00 / 1 000 requests = $0.032 each** (5 000 free per month)
+* worst case per call: itinerary 8 × $0.032 = **$0.256**, trip 12 × $0.032 = **$0.384**
+
+Prices are set above that ceiling, not at it: **$0.50** (≈2× the itinerary worst
+case) and **$2.00** (≈5× the trip worst case). The rest is pod time and the risk
+that a provider price rises; neither tier can lose money on a settled call. A
+full Kiseki *agent* run (the profile, 91–453 model calls) costs roughly $0.50–2.00
+in tokens and is deliberately NOT what these endpoints run — they call one cheap
+model, not the chat relay.
 
 ## Not in this change
 

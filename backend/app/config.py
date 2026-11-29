@@ -198,20 +198,51 @@ TOOLS_MODEL_URL = os.environ.get(
 # 2 400 and at 8 000 tokens; deepseek-v4.1-flash truncated at 4 000. glm-5.3-flash
 # answers in ~19 s with 0 reasoning tokens — hence the default. Do not "fix" an
 # empty answer by raising max_tokens on a reasoning model.
-TOOLS_MODEL = os.environ.get("KISEKI_TOOLS_MODEL", "glm-5.3-flash")
+TOOLS_MODEL = os.environ.get("KISEKI_TOOLS_MODEL", "hy4-flash-free")
+# Budgets, not style: hy4-flash-free is a REASONING model that spends ~7-8k
+# tokens thinking before it writes the answer. Measured 2026-11-29: at 2 400
+# max_tokens the answer is EMPTY (the whole budget went to reasoning); at
+# 16 000 it returns the full ~3.5k-char plan in ~50 s. Never lower these.
+# 24k/40k rather than the observed 9-10k: one measured run at a 16k budget
+# burned the whole allowance on reasoning and returned nothing, so the budget
+# carries headroom for a bad roll. The model is free on this plan, so the only
+# cost of that headroom is latency, and the retry covers the rare empty answer.
+TOOLS_MAX_TOKENS_ITINERARY = int(os.environ.get("KISEKI_TOOLS_MAX_TOKENS_ITINERARY", "24000"))
+TOOLS_MAX_TOKENS_TRIP = int(os.environ.get("KISEKI_TOOLS_MAX_TOKENS_TRIP", "40000"))
 TOOLS_MODEL_KEY = os.environ.get("KISEKI_TOOLS_MODEL_KEY", "")
-TOOLS_MODEL_TIMEOUT = float(os.environ.get("KISEKI_TOOLS_MODEL_TIMEOUT", "90"))
-# Hard cap on Places lookups per call: one document, not a geocoding feed.
+# A reasoning model at a 24k budget can think for well over a minute; a short
+# read timeout turns a slow-but-valid run into a 502.
+TOOLS_MODEL_TIMEOUT = float(os.environ.get("KISEKI_TOOLS_MODEL_TIMEOUT", "180"))
+# Hard caps on Places lookups per call: one document, not a geocoding feed.
+# Text Search (Pro) is $0.032/request (5 000 free/month), so these caps ARE the
+# cost ceiling that the prices below have to cover with margin.
 TOOLS_MAX_PLACE_LOOKUPS = int(os.environ.get("KISEKI_TOOLS_MAX_PLACE_LOOKUPS", "12"))
+TOOLS_LOOKUPS_ITINERARY = int(os.environ.get("KISEKI_TOOLS_LOOKUPS_ITINERARY", "8"))
+TOOLS_LOOKUPS_TRIP = int(os.environ.get("KISEKI_TOOLS_LOOKUPS_TRIP", "12"))
 
-# x402 (https://x402.org). Defaults are TESTNET + the public facilitator so an
-# accidental enable cannot take real money; production sets the CDP facilitator
-# (https://api.cdp.coinbase.com/platform/v2/x402) and eip155:8453 (Base).
+# x402 (https://x402.org). Defaults are the CDP facilitator on Base mainnet,
+# because that is what the paid surface actually runs on; set
+# X402_FACILITATOR_URL=https://x402.org/facilitator + X402_NETWORK=eip155:84532
+# for testnet. With X402_PAY_TO unset the whole gate stays closed (503).
 X402_PAY_TO = os.environ.get("X402_PAY_TO", "")
-X402_NETWORK = os.environ.get("X402_NETWORK", "eip155:84532")
-X402_FACILITATOR_URL = os.environ.get("X402_FACILITATOR_URL", "https://x402.org/facilitator")
-# Optional bearer for facilitators that require auth (CDP). Never logged.
+X402_NETWORK = os.environ.get("X402_NETWORK", "eip155:8453")
+# PayAI is the default because it verifies and settles on Base mainnet with no
+# credential at all (its /supported advertises x402 v2 exact on eip155:8453 with
+# the canonical USDC). CDP is the opt-in alternative: it also indexes Bazaar, but
+# every call needs a path-bound EdDSA JWT, i.e. the key file below.
+X402_FACILITATOR_URL = os.environ.get(
+    "X402_FACILITATOR_URL", "https://facilitator.payai.network"
+)
+# CDP auth: the key is Ed25519 and each request gets its own short-lived JWT
+# (see app/cdp_auth.py). The mounted Secret path is the deployment path; the
+# two env vars are the fallback for a bare checkout.
+X402_CDP_KEY_FILE = os.environ.get("X402_CDP_KEY_FILE", "/var/run/secrets/kiseki/cdp-key.json")
+X402_CDP_KEY_ID = os.environ.get("X402_CDP_KEY_ID", "")
+X402_CDP_PRIVATE_KEY = os.environ.get("X402_CDP_PRIVATE_KEY", "")
+# Optional static bearer for a facilitator that accepts one. Never logged.
 X402_FACILITATOR_TOKEN = os.environ.get("X402_FACILITATOR_TOKEN", "")
-# Price strings are x402 "Money" values ("$0.10" = 0.10 USDC, 6 decimals).
-X402_PRICE_ITINERARY = os.environ.get("X402_PRICE_ITINERARY", "$0.10")
+# Price strings are x402 "Money" values ("$0.50" = 0.50 USDC, 6 decimals).
+# Priced above the worst-case provider cost, not at it: 8 lookups x $0.032 =
+# $0.256, 12 x $0.032 = $0.384, plus a free model and pod time.
+X402_PRICE_ITINERARY = os.environ.get("X402_PRICE_ITINERARY", "$0.50")
 X402_PRICE_TRIP = os.environ.get("X402_PRICE_TRIP", "$2.00")

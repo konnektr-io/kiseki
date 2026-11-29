@@ -102,6 +102,10 @@ def _clean(monkeypatch):
     # Ready by default for these tests; individual tests opt out.
     monkeypatch.setattr(tools, "TOOLS_MODEL_KEY", "test-key", raising=True)
     monkeypatch.setattr(tools, "X402_PAY_TO", "0x0000000000000000000000000000000000000001")
+    # The middleware is installed at import time (env is unset in CI), so the
+    # installed flag is what the handlers actually check.
+    monkeypatch.setattr(tools, "_GATE_INSTALLED", True)
+    monkeypatch.setattr(tools, "_GATE_ERROR", None)
     yield
 
 
@@ -121,6 +125,17 @@ def test_unconfigured_model_is_closed(monkeypatch):
     response = client.post("/api/tools/itinerary", json=BRIEF)
     assert response.status_code == 503
     assert "model" in response.json()["detail"]
+
+
+def test_configured_payto_without_installed_gate_is_closed(monkeypatch):
+    """A payTo that did not produce a working middleware must NOT serve free."""
+    monkeypatch.setattr(tools, "_GATE_INSTALLED", False)
+    monkeypatch.setattr(tools, "_GATE_ERROR", "CDP key unusable (CDPKeyError)")
+    _stub_model(monkeypatch, ITINERARY)
+    response = client.post("/api/tools/itinerary", json=BRIEF)
+    assert response.status_code == 503
+    assert "failed to install" in response.json()["detail"]
+    assert client.get("/api/tools/status").json()["ready"] is False
 
 
 def test_unconfigured_payment_is_closed(monkeypatch):
@@ -202,8 +217,8 @@ def test_place_lookups_are_capped(monkeypatch):
     _stub_model(monkeypatch, document)
     reset_rate_limits()
     body = client.post("/api/tools/itinerary", json=BRIEF).json()
-    assert lookups["n"] == tools.TOOLS_MAX_PLACE_LOOKUPS
-    assert body["meta"]["place_lookups"] == tools.TOOLS_MAX_PLACE_LOOKUPS
+    assert lookups["n"] == tools.TOOLS_LOOKUPS_ITINERARY
+    assert body["meta"]["place_lookups"] == tools.TOOLS_LOOKUPS_ITINERARY
 
 
 def test_trip_markdown_and_consecutive_dates(monkeypatch):
