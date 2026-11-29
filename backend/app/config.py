@@ -172,3 +172,46 @@ STRAVA_REDIRECT_URI = os.environ.get(
 # per-athlete refresh lock or swap a token in), not secrecy. Falls back to the
 # client secret so a deployment only has to provide the one pair.
 STRAVA_COOKIE_SECRET = os.environ.get("STRAVA_COOKIE_SECRET", "")
+
+# ---------------------------------------------------------------------------
+# Paid agent tools (#477) — x402-gated itinerary/trip generation.
+#
+# Two stateless markdown-first endpoints for autonomous agents that cannot
+# sign in (POST /api/tools/itinerary, POST /api/tools/trip). They are sold per
+# request: the x402 middleware answers 402 + PAYMENT-REQUIRED, the buyer retries
+# with PAYMENT-SIGNATURE, and the facilitator verifies/settles. No account, no
+# API key and no wallet is issued to the buyer, and neither the wallet nor any
+# payment code lives in Kiseki beyond the facilitator client.
+#
+# Fail-closed by design: with X402_PAY_TO or KISEKI_TOOLS_MODEL_KEY absent the
+# routes answer 503 and generate nothing — there is no unconfigured path that
+# serves the same output for free.
+TOOLS_MODEL_URL = os.environ.get(
+    "KISEKI_TOOLS_MODEL_URL", "https://opencode.ai/zen/go/v1"
+).rstrip("/")
+# A cheap in-plan model is deliberate (Niko, 2026-11-29): the value of these
+# tools is Kiseki's grounding + validation, not the model. Keep it in config so
+# the model can be swapped without touching code.
+#
+# Measured on OpenCode Go (2026-11-29, this exact prompt): hy4-flash-free spends
+# its entire max_tokens budget on hidden reasoning and returns EMPTY content at
+# 2 400 and at 8 000 tokens; deepseek-v4.1-flash truncated at 4 000. glm-5.3-flash
+# answers in ~19 s with 0 reasoning tokens — hence the default. Do not "fix" an
+# empty answer by raising max_tokens on a reasoning model.
+TOOLS_MODEL = os.environ.get("KISEKI_TOOLS_MODEL", "glm-5.3-flash")
+TOOLS_MODEL_KEY = os.environ.get("KISEKI_TOOLS_MODEL_KEY", "")
+TOOLS_MODEL_TIMEOUT = float(os.environ.get("KISEKI_TOOLS_MODEL_TIMEOUT", "90"))
+# Hard cap on Places lookups per call: one document, not a geocoding feed.
+TOOLS_MAX_PLACE_LOOKUPS = int(os.environ.get("KISEKI_TOOLS_MAX_PLACE_LOOKUPS", "12"))
+
+# x402 (https://x402.org). Defaults are TESTNET + the public facilitator so an
+# accidental enable cannot take real money; production sets the CDP facilitator
+# (https://api.cdp.coinbase.com/platform/v2/x402) and eip155:8453 (Base).
+X402_PAY_TO = os.environ.get("X402_PAY_TO", "")
+X402_NETWORK = os.environ.get("X402_NETWORK", "eip155:84532")
+X402_FACILITATOR_URL = os.environ.get("X402_FACILITATOR_URL", "https://x402.org/facilitator")
+# Optional bearer for facilitators that require auth (CDP). Never logged.
+X402_FACILITATOR_TOKEN = os.environ.get("X402_FACILITATOR_TOKEN", "")
+# Price strings are x402 "Money" values ("$0.10" = 0.10 USDC, 6 decimals).
+X402_PRICE_ITINERARY = os.environ.get("X402_PRICE_ITINERARY", "$0.10")
+X402_PRICE_TRIP = os.environ.get("X402_PRICE_TRIP", "$2.00")

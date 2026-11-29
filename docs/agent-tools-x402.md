@@ -1,0 +1,133 @@
+# Paid agent tools (x402) — `POST /api/tools/itinerary` and `/api/tools/trip`
+
+Status: **implemented, not yet enabled in production** (no payTo / model credential
+in the deployment). Issue: [#477](https://github.com/konnektr-io/kiseki/issues/477).
+
+Kiseki already has an agent surface for *humans* ([#421](https://github.com/konnektr-io/kiseki/issues/421):
+MCP, the human's own credential). These two routes are the other front door: for
+autonomous agents that cannot sign in as a user. They are sold **per request** with
+[x402](https://x402.org) — no account, no API key, no wallet is issued to the buyer.
+
+They are a different product from [#307](https://github.com/konnektr-io/kiseki/issues/307)
+(print-on-demand booklets), and adjacent to it: the same trip content, sold as a
+document instead of paper.
+
+## Two tiers
+
+| | `POST /api/tools/itinerary` | `POST /api/tools/trip` |
+|---|---|---|
+| Price (default) | `$0.10` | `$2.00` |
+| Output | markdown: places grouped per day, in visiting order | markdown + `plan` (dated day/block structure) |
+| Calendar | none — grouping only | consecutive dates from `start_date` |
+| Admin | none | `todos` (pre-trip: permits, bookings, gear; ≤ 8) |
+| Model calls | 1 (+1 retry) | 1 (+1 retry) |
+| Places lookups | ≤ 12 | ≤ 12 |
+
+Cheap tier request:
+
+```json
+{"prompt": "Four days in northern Iceland in February, waterfalls and hot springs",
+ "region": "Iceland", "days": 4,
+ "interests": ["waterfalls", "hot springs"], "pace": "normal"}
+```
+
+Expensive tier request: the same plus `"start_date": "2027-02-15"` (`days` required).
+
+Both respond with:
+
+```json
+{"markdown": "# ...", "meta": {"tool": "...", "model": "...", "generated_at": "...",
+ "days": 4, "places": 14, "place_lookups": 12, "payment": {"scheme": "exact",
+ "network": "eip155:84532", "price": "$0.10"}, "attribution": {...}}}
+```
+
+`/api/tools/trip` additionally returns `plan` (title, summary, start_date, timezone,
+days[date, title, blocks[kind, title, text, place]], todos). `plan` is **not** a
+persisted Kiseki trip: nothing is written, no account is created, no claim token is
+minted.
+
+`GET /api/tools/status` is free and read-only: readiness, network, facilitator and
+prices. It never exposes the credential.
+
+## Payment flow
+
+1. Buyer `POST`s the brief without payment → `402` + `PAYMENT-REQUIRED` header
+   (base64 JSON, x402 v2) describing the exact amount, asset, network and `payTo`.
+2. Buyer signs the payment and retries with `PAYMENT-SIGNATURE`.
+3. The x402 middleware asks the facilitator to `verify`, runs the handler, then asks
+   it to `settle`; the response carries `PAYMENT-RESPONSE`.
+
+Nothing about the wallet or settlement lives in Kiseki beyond the facilitator client
+(in the middleware). Kiseki's own code never receives a private key.
+
+Config (all optional; **absent = closed**):
+
+| Variable | Default | Notes |
+|---|---|---|
+| `X402_PAY_TO` | *(unset)* | Unset ⇒ gate not installed and both routes answer 503 |
+| `X402_NETWORK` | `eip155:84532` | Base **Sepolia** on purpose: an accidental enable must not take real money. Production: `eip155:8453` |
+| `X402_FACILITATOR_URL` | `https://x402.org/facilitator` | Production: `https://api.cdp.coinbase.com/platform/v2/x402` |
+| `X402_FACILITATOR_TOKEN` | *(unset)* | Bearer for facilitators that authenticate (CDP) |
+| `X402_PRICE_ITINERARY` / `X402_PRICE_TRIP` | `$0.10` / `$2.00` | x402 money strings |
+| `KISEKI_TOOLS_MODEL_KEY` | *(unset)* | Unset ⇒ 503 (no free path) |
+| `KISEKI_TOOLS_MODEL` | `glm-5.3-flash` | See below — **not** a reasoning model |
+| `KISEKI_TOOLS_MODEL_URL` | `https://opencode.ai/zen/go/v1` | OpenAI-compatible |
+| `KISEKI_TOOLS_MAX_PLACE_LOOKUPS` | `12` | Hard cap per call |
+
+**Fail-closed is the whole security model.** The routes are new paths; the existing
+public trip routes stay anonymous and free. If either the model credential or
+`X402_PAY_TO` is missing the handlers answer `503` before generating anything, so
+there is no configuration in which the same output is reachable without paying.
+
+## Model choice — measured, not assumed
+
+Measured on OpenCode Go against this exact prompt (2026-11-29):
+
+| Model | Result |
+|---|---|
+| `hy4-flash-free` | **unusable**: consumed 2 400 / 2 400 and 8 000 / 8 000 tokens on hidden reasoning, `content` empty, `finish_reason=length` |
+| `deepseek-v4.1-flash` | truncated at 4 000 (309 chars of JSON, 3 930 reasoning tokens) |
+| `qwen3.8-flash` | works; 15 398 reasoning tokens, 135 s |
+| `mimo-v2.6-flash` | works; 5 679 chars, 93 s |
+| **`glm-5.3-flash`** | **works; 2 924 chars, 0 reasoning tokens, 18.5 s** |
+
+Hence the default. A reasoning-heavy model needs a much larger budget and buys
+nothing here: the value is Kiseki's validator, not the model's deliberation. The
+model is configuration, so swapping it needs no code change.
+
+## Licence rules (why the output looks like this)
+
+Decided 2026-11-29. The output is a **document**, not a data feed:
+
+* Places content may be written into the document — name, address, coordinate as
+  prose, the way a human writing an itinerary would use it. Attribution is rendered
+  in the footer.
+* No `place_id`, no `googleMapsUri`, no provider URLs in the response or the
+  markdown. Those are the fields that would turn a document into a resale of the
+  Places API (EEA ToS 3.3.1(b) "sell, resell, sublicense, transfer, or distribute";
+  3.3.2(a) "pre-fetch, index, store, reshare, or rehost").
+* Nothing Places-derived is persisted or cached by these tools.
+* Lookups are capped (12/call, deduped by name) — one trip, not a geocoding grid.
+* No provider passthrough is sold here: no weather endpoint, no HERE routes, no raw
+  place search. Weather would need a commercial Open-Meteo subscription; HERE grants
+  no resale right; the public Nominatim forbids reselling geocoding results.
+
+Coordinates are **always re-resolved** through Places rather than trusted from the
+model: a model-written pin is plausible prose, and a wrong pin is exactly the defect
+this tool exists to prevent. If the lookup fails, the model's coordinates are kept
+and the failure is silent — the document is still a document.
+
+## Cost and price
+
+Marginal cost is one model call plus ≤ 12 Places lookups. On the flat OpenCode Go
+plan the model is included; Places is the only variable cost (pennies per call at
+Text Search pricing). The prices are therefore **not** cost recovery — they are
+value and abuse protection. A full Kiseki *agent* run (the profile, 91–453 model
+calls) costs roughly $0.50–2.00 in tokens and must not be sold at a per-call price;
+that is why these endpoints call a single cheap model rather than the chat relay.
+
+## Not in this change
+
+* Enabling it in production (needs `X402_PAY_TO`, a facilitator and the model key).
+* Persisting a generated trip, claim tokens, or any per-buyer record.
+* A discovery/listing entry (x402 Bazaar metadata) beyond the route descriptions.

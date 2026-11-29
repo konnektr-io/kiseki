@@ -1,0 +1,736 @@
+"""Paid agent tools — x402-gated itinerary and trip generation (#477).
+
+Two stateless, markdown-first endpoints for autonomous agents that cannot
+sign in the way a human does:
+
+    POST /api/tools/itinerary   cheap: brief -> day-grouped POIs (no dates,
+                                no todos, no bookings)
+    POST /api/tools/trip        expensive: brief + real dates -> day/block plan
+                                plus its markdown rendering
+
+Both are sold per request through x402: the middleware answers ``402`` with a
+``PAYMENT-REQUIRED`` challenge, the buyer retries with ``PAYMENT-SIGNATURE`` and
+the facilitator verifies/settles. No account, API key or wallet is issued to the
+buyer; Kiseki never stores a wallet or runs payment code of its own.
+
+Fail-closed: with ``X402_PAY_TO`` or ``KISEKI_TOOLS_MODEL_KEY`` absent the
+routes answer 503 and generate nothing. There is no configuration in which the
+same output is reachable for free.
+
+Licence rules (Niko, 2026-11-29 — docs/agent-tools-x402.md):
+
+* Places data may be **written into** the document — a name, an address and a
+  coordinate as prose, the way a human writing an itinerary would use them.
+* It must not be returned as a **data feed**: no ``place_id``, no
+  ``googleMapsUri``, and nothing Places-derived is persisted or cached here
+  (``places.search_place``'s own transient display cache aside).
+* No provider passthrough is sold: no weather, no HERE routes, no raw Places
+  search endpoint. If a provider's terms do not allow the output, it does not
+  get a route.
+
+The value of these tools is not the model: it is the grounding (real places,
+real coordinates) plus the validator, which rejects invented or non-consecutive
+plans. A free model is therefore an acceptable generator — it proposes, Kiseki
+checks.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Literal
+
+import httpx
+from fastapi import HTTPException, Request
+from pydantic import BaseModel, Field
+
+from . import places
+from .config import (
+    TOOLS_MAX_PLACE_LOOKUPS,
+    TOOLS_MODEL,
+    TOOLS_MODEL_KEY,
+    TOOLS_MODEL_TIMEOUT,
+    TOOLS_MODEL_URL,
+    X402_FACILITATOR_TOKEN,
+    X402_FACILITATOR_URL,
+    X402_NETWORK,
+    X402_PAY_TO,
+    X402_PRICE_ITINERARY,
+    X402_PRICE_TRIP,
+)
+from .ratelimit import allow
+
+#: Route paths, also the keys handed to the x402 middleware (see
+#: :func:`install_payment_gate`). They are new paths on purpose: the existing
+#: public trip routes must never become the paid artefact.
+ROUTE_ITINERARY = "/api/tools/itinerary"
+ROUTE_TRIP = "/api/tools/trip"
+
+MAX_DAYS_ITINERARY = 14
+MAX_DAYS_TRIP = 30
+MAX_PLACES_TOTAL = 40
+MAX_PROMPT_CHARS = 2_000
+
+ATTRIBUTION = {
+    "place_data": "Google Maps Platform",
+    "note": (
+        "Places were used to author this document; no place identifiers are "
+        "returned. Verify opening hours and access before travelling."
+    ),
+}
+
+
+class ToolsUnavailable(RuntimeError):
+    """The tool cannot run in this deployment (missing model or payment config)."""
+
+
+class GenerationError(RuntimeError):
+    """The model produced something the validator refused twice."""
+
+
+# ---------------------------------------------------------------------------
+# Request models
+# ---------------------------------------------------------------------------
+
+
+class BriefFields(BaseModel):
+    """The part both tiers share: what to plan, where, and how hard."""
+
+    prompt: str = Field(min_length=8, max_length=MAX_PROMPT_CHARS)
+    region: str | None = Field(default=None, max_length=120)
+    interests: list[str] = Field(default_factory=list, max_length=8)
+    pace: Literal["slow", "normal", "fast"] = "normal"
+
+
+class ItineraryBrief(BriefFields):
+    """A cheap itinerary ask: what, where, how long — no calendar, no admin."""
+
+    days: int | None = Field(default=None, ge=1, le=MAX_DAYS_ITINERARY)
+
+
+class TripBrief(BriefFields):
+    """A full trip ask: the same brief plus the calendar anchor."""
+
+    start_date: date
+    days: int = Field(ge=1, le=MAX_DAYS_TRIP)
+
+
+# ---------------------------------------------------------------------------
+# Readiness
+# ---------------------------------------------------------------------------
+
+
+def tools_ready() -> bool:
+    """True when both generation and payment are configured (fail-closed)."""
+    return bool(TOOLS_MODEL_KEY and X402_PAY_TO)
+
+
+def _require_ready() -> None:
+    if not TOOLS_MODEL_KEY:
+        raise ToolsUnavailable("model credential is not configured")
+    if not X402_PAY_TO:
+        raise ToolsUnavailable("payment gate is not configured")
+
+
+# ---------------------------------------------------------------------------
+# Model call
+# ---------------------------------------------------------------------------
+
+_SYSTEM = (
+    "You are Kiseki's trip planner. You answer with ONE JSON object and nothing "
+    "else — no prose, no markdown fences.\n"
+    "Hard rules:\n"
+    "- Only real, existing places. Never invent a name, an address or a coordinate.\n"
+    "- If you are not confident of a place's coordinates, use null for both lat and lng.\n"
+    "- Never output place IDs, URLs, prices, booking references or opening hours.\n"
+    "- Keep every text field under 240 characters.\n"
+)
+
+
+def _model_call(user: str, *, max_tokens: int) -> str:
+    """One OpenAI-compatible chat completion. Blocking; callers are sync routes."""
+    if not TOOLS_MODEL_KEY:
+        raise ToolsUnavailable("model credential is not configured")
+    payload = {
+        "model": TOOLS_MODEL,
+        "messages": [
+            {"role": "system", "content": _SYSTEM},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0.2,
+        "max_tokens": max_tokens,
+    }
+    headers = {
+        "Authorization": f"Bearer {TOOLS_MODEL_KEY}",
+        "Content-Type": "application/json",
+        # OpenCode routes/sessions are keyed on this; harmless elsewhere.
+        "x-opencode-session": "kiseki-tools",
+        "User-Agent": "kiseki-tools/1.0",
+    }
+    try:
+        with httpx.Client(timeout=TOOLS_MODEL_TIMEOUT) as client:
+            response = client.post(
+                f"{TOOLS_MODEL_URL}/chat/completions", json=payload, headers=headers
+            )
+    except httpx.HTTPError as exc:  # network, timeout, DNS
+        raise GenerationError(f"model request failed: {type(exc).__name__}") from exc
+    if response.status_code != 200:
+        raise GenerationError(f"model answered {response.status_code}")
+    try:
+        body = response.json()
+        choice = body["choices"][0]
+        content = choice["message"].get("content") or ""
+        reason = choice.get("finish_reason")
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise GenerationError("model returned an unreadable body") from exc
+    if not content and reason == "length":
+        # Measured on OpenCode Go (2026-11-29): hy4-flash-free spends its whole
+        # budget on hidden reasoning and returns an EMPTY answer at 2.4k *and*
+        # 8k tokens. Name the failure instead of retrying into the same wall.
+        raise GenerationError(
+            "model budget exhausted by reasoning before any answer "
+            "(reasoning-heavy model; use a chat model such as glm-5.3-flash)"
+        )
+    return content
+
+
+def _json_object(text: str) -> dict[str, Any]:
+    """Extract the first JSON object from a model reply (tolerates fences)."""
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```[a-zA-Z]*\s*", "", stripped)
+        stripped = re.sub(r"\s*```$", "", stripped)
+    start, end = stripped.find("{"), stripped.rfind("}")
+    if start < 0 or end <= start:
+        raise GenerationError("model did not return a JSON object")
+    try:
+        parsed = json.loads(stripped[start : end + 1])
+    except ValueError as exc:
+        raise GenerationError("model returned invalid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise GenerationError("model returned JSON that is not an object")
+    return parsed
+
+
+def _generate(
+    user_prompt: str, validate, *, max_tokens: int
+) -> tuple[dict[str, Any], list[str]]:
+    """Ask, parse, validate — one retry with the validator's complaints appended.
+
+    The retry is the whole reason a free model is acceptable here: the second
+    turn sees exactly what was wrong ("day 3 is empty", "dates are not
+    consecutive") instead of guessing again from scratch.
+    """
+    prompt = user_prompt
+    problems: list[str] = []
+    for _ in range(2):
+        raw = _model_call(prompt, max_tokens=max_tokens)
+        document = _json_object(raw)
+        problems = validate(document)
+        if not problems:
+            return document, []
+        prompt = (
+            user_prompt
+            + "\n\nYour previous answer was rejected for these reasons:\n- "
+            + "\n- ".join(problems[:8])
+            + "\nReturn a corrected JSON object only."
+        )
+    raise GenerationError("plan failed validation twice: " + "; ".join(problems[:4]))
+
+
+# ---------------------------------------------------------------------------
+# Brief rendering
+# ---------------------------------------------------------------------------
+
+
+def _brief_prompt(brief: BriefFields, *, with_dates: bool) -> str:
+    parts = [f"Request: {brief.prompt.strip()}"]
+    if brief.region:
+        parts.append(f"Region: {brief.region.strip()}")
+    if brief.days:
+        parts.append(f"Days: exactly {brief.days}")
+    if brief.interests:
+        parts.append("Interests: " + ", ".join(i.strip() for i in brief.interests if i.strip()))
+    parts.append(f"Pace: {brief.pace}")
+    if with_dates and isinstance(brief, TripBrief):
+        last = brief.start_date + timedelta(days=brief.days - 1)
+        parts.append(f"Start date: {brief.start_date.isoformat()} (last day {last.isoformat()})")
+    return "\n".join(parts)
+
+
+_ITINERARY_SHAPE = """
+Return this JSON shape:
+{"title": str, "summary": str,
+ "days": [{"label": str, "theme": str,
+           "places": [{"name": str, "why": str,
+                       "lat": number|null, "lng": number|null,
+                       "address": str|null}]}]}
+Rules: 3-5 places per day, ordered as they should be visited. Grouping by day
+is a visiting order, NOT a calendar: no dates, no times, no bookings.
+"""
+
+_TRIP_SHAPE = """
+Return this JSON shape:
+{"title": str, "summary": str, "start_date": "YYYY-MM-DD", "timezone": str,
+ "days": [{"date": "YYYY-MM-DD", "title": str,
+           "blocks": [{"kind": "activity"|"drive"|"stay"|"meal",
+                       "title": str, "text": str,
+                       "place": {"name": str, "lat": number|null,
+                                 "lng": number|null, "address": str|null}|null}]}],
+ "todos": [{"text": str}]}
+Rules: one entry per day, consecutive from start_date. 2-5 blocks per day.
+Todos are pre-trip admin only (permits, bookings, gear) — at most 8.
+"""
+
+
+# ---------------------------------------------------------------------------
+# Validators
+# ---------------------------------------------------------------------------
+
+_ALLOWED_KINDS = {"activity", "drive", "stay", "meal"}
+
+
+def _clean_text(value: Any, limit: int = 400) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:limit]
+
+
+def _coord(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not (-180.0 <= number <= 180.0):
+        return None
+    return number
+
+
+def _place_problems(place: Any, where: str, problems: list[str]) -> None:
+    if not isinstance(place, dict):
+        problems.append(f"{where}: place is not an object")
+        return
+    if not _clean_text(place.get("name")):
+        problems.append(f"{where}: place has no name")
+    lat, lng = _coord(place.get("lat")), _coord(place.get("lng"))
+    if (lat is None) != (lng is None):
+        problems.append(f"{where}: lat/lng must both be numbers or both null")
+
+
+def _validate_common(
+    document: dict[str, Any],
+    *,
+    expect_days: int | None,
+    max_days: int,
+    require_day_places: bool,
+) -> list[str]:
+    """Checks both shapes share: a day list, a title, real places, no repeats."""
+    problems: list[str] = []
+    days = document.get("days")
+    if not isinstance(days, list) or not days:
+        return ["'days' must be a non-empty list"]
+    if len(days) > max_days:
+        problems.append(f"too many days ({len(days)} > {max_days})")
+    if expect_days is not None and len(days) != expect_days:
+        problems.append(f"expected exactly {expect_days} days, got {len(days)}")
+    if not _clean_text(document.get("title")):
+        problems.append("'title' is required")
+    if require_day_places:
+        for index, day in enumerate(days, start=1):
+            if not isinstance(day, dict):
+                problems.append(f"day {index} is not an object")
+                continue
+            items = day.get("places")
+            if not isinstance(items, list) or not items:
+                problems.append(f"day {index} has no places")
+                continue
+            for position, entry in enumerate(items, start=1):
+                _place_problems(entry, f"day {index} place {position}", problems)
+    total = 0
+    seen: set[str] = set()
+    for entry in _iter_places(document):
+        name = _clean_text(entry.get("name"))
+        key = name.casefold()
+        if key and key in seen:
+            problems.append(f"duplicate place '{name}'")
+        seen.add(key)
+        total += 1
+    if total > MAX_PLACES_TOTAL:
+        problems.append(f"too many places ({total} > {MAX_PLACES_TOTAL})")
+    return problems
+
+
+def validate_itinerary(document: dict[str, Any], *, expect_days: int | None) -> list[str]:
+    """The cheap tier: every day needs at least one real place."""
+    return _validate_common(
+        document,
+        expect_days=expect_days,
+        max_days=MAX_DAYS_ITINERARY,
+        require_day_places=True,
+    )
+
+
+def validate_trip(document: dict[str, Any], *, brief: TripBrief) -> list[str]:
+    """The expensive tier: shared checks plus the calendar and block shape."""
+    problems = _validate_common(
+        document,
+        expect_days=brief.days,
+        max_days=MAX_DAYS_TRIP,
+        require_day_places=False,
+    )
+    if problems:
+        return problems
+    expected = [brief.start_date + timedelta(days=offset) for offset in range(brief.days)]
+    got: list[date] = []
+    for index, day in enumerate(document.get("days") or [], start=1):
+        raw = day.get("date") if isinstance(day, dict) else None
+        try:
+            got.append(date.fromisoformat(str(raw)))
+        except (TypeError, ValueError):
+            problems.append(f"day {index} has an invalid date ({raw!r})")
+            return problems
+        blocks = day.get("blocks")
+        if not isinstance(blocks, list) or not blocks:
+            problems.append(f"day {index} has no blocks")
+            continue
+        if len(blocks) > 8:
+            problems.append(f"day {index} has too many blocks ({len(blocks)})")
+        for position, block in enumerate(blocks, start=1):
+            if not isinstance(block, dict):
+                problems.append(f"day {index} block {position} is not an object")
+                continue
+            if _clean_text(block.get("title")) == "":
+                problems.append(f"day {index} block {position} has no title")
+            if block.get("kind") not in _ALLOWED_KINDS:
+                problems.append(f"day {index} block {position} has an unknown kind")
+            if block.get("place") is not None:
+                _place_problems(block["place"], f"day {index} block {position}", problems)
+    if got and got != expected:
+        problems.append(
+            "dates must be consecutive from "
+            f"{brief.start_date.isoformat()}: expected "
+            f"{expected[0].isoformat()}..{expected[-1].isoformat()}"
+        )
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# Grounding
+# ---------------------------------------------------------------------------
+
+
+def _iter_places(document: dict[str, Any]):
+    """Yield every place dict in either document shape."""
+    for day in document.get("days") or []:
+        if not isinstance(day, dict):
+            continue
+        for entry in day.get("places") or []:
+            if isinstance(entry, dict):
+                yield entry
+        for block in day.get("blocks") or []:
+            if isinstance(block, dict) and isinstance(block.get("place"), dict):
+                yield block["place"]
+
+
+def _ground_places(document: dict[str, Any]) -> int:
+    """Fill missing coordinates from Places, capped and never stored.
+
+    Returns the number of lookups actually made. Deliberately keeps only
+    ``name``/``address``/``lat``/``lng`` from the provider answer: a place ID
+    or Maps URI in a sold artefact turns a document into a data feed, which is
+    exactly what the provider terms forbid (docs/agent-tools-x402.md).
+    """
+    lookups = 0
+    resolved: set[str] = set()
+    anchor: tuple[float, float] | None = None
+    for place in _iter_places(document):
+        lat, lng = _coord(place.get("lat")), _coord(place.get("lng"))
+        name = _clean_text(place.get("name"), 160)
+        key = name.casefold()
+        # Resolve even when the model offered coordinates: a model-written pin
+        # is plausible prose, not a measurement, and a wrong pin is exactly the
+        # defect this tool exists to prevent. The cap bounds provider spend.
+        if not name or key in resolved or lookups >= TOOLS_MAX_PLACE_LOOKUPS:
+            if lat is not None and lng is not None:
+                anchor = (lat, lng)
+            continue
+        resolved.add(key)
+        lookups += 1
+        found = places.search_place(name, near=anchor)
+        if not found:
+            if lat is not None and lng is not None:
+                anchor = (lat, lng)
+            continue
+        found_lat, found_lng = _coord(found.get("lat")), _coord(found.get("lng"))
+        if found_lat is None or found_lng is None:
+            continue
+        place["lat"], place["lng"] = found_lat, found_lng
+        if not _clean_text(place.get("address")) and found.get("address"):
+            place["address"] = _clean_text(found["address"], 200)
+        anchor = (found_lat, found_lng)
+    return lookups
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+
+def _pretty_coords(place: dict[str, Any]) -> str:
+    lat, lng = _coord(place.get("lat")), _coord(place.get("lng"))
+    if lat is None or lng is None:
+        return ""
+    return f"{lat:.5f}, {lng:.5f}"
+
+
+def render_itinerary(document: dict[str, Any], *, meta: dict[str, Any]) -> str:
+    lines = [f"# {_clean_text(document.get('title'), 160)}", ""]
+    summary = _clean_text(document.get("summary"), 600)
+    if summary:
+        lines += [summary, ""]
+    for index, day in enumerate(document.get("days") or [], start=1):
+        heading = _clean_text(day.get("label"), 80) or f"Day {index}"
+        theme = _clean_text(day.get("theme"), 120)
+        lines += [f"## {heading}" + (f" — {theme}" if theme else ""), ""]
+        for position, place in enumerate(day.get("places") or [], start=1):
+            name = _clean_text(place.get("name"), 160)
+            why = _clean_text(place.get("why"), 300)
+            lines.append(f"{position}. **{name}**" + (f" — {why}" if why else ""))
+            detail = " · ".join(
+                part
+                for part in (_clean_text(place.get("address"), 200), _pretty_coords(place))
+                if part
+            )
+            if detail:
+                lines.append(f"   {detail}")
+        lines.append("")
+    return "\n".join(lines) + _footer(meta)
+
+
+def render_trip(document: dict[str, Any], *, meta: dict[str, Any]) -> str:
+    lines = [f"# {_clean_text(document.get('title'), 160)}", ""]
+    summary = _clean_text(document.get("summary"), 600)
+    if summary:
+        lines += [summary, ""]
+    for day in document.get("days") or []:
+        day_date = _clean_text(day.get("date"), 20)
+        title = _clean_text(day.get("title"), 120)
+        lines += [f"## {day_date}" + (f" — {title}" if title else ""), ""]
+        for block in day.get("blocks") or []:
+            kind = _clean_text(block.get("kind"), 20) or "activity"
+            block_title = _clean_text(block.get("title"), 160)
+            text = _clean_text(block.get("text"), 600)
+            lines.append(f"- **{block_title}** _({kind})_" + (f" — {text}" if text else ""))
+            place = block.get("place")
+            if isinstance(place, dict):
+                detail = " · ".join(
+                    part
+                    for part in (
+                        _clean_text(place.get("name"), 160),
+                        _clean_text(place.get("address"), 200),
+                        _pretty_coords(place),
+                    )
+                    if part
+                )
+                if detail:
+                    lines.append(f"  {detail}")
+        lines.append("")
+    todos = [item for item in (document.get("todos") or []) if isinstance(item, dict)]
+    if todos:
+        lines += ["## Before you go", ""]
+        for item in todos:
+            text = _clean_text(item.get("text"), 200)
+            if text:
+                lines.append(f"- [ ] {text}")
+        lines.append("")
+    return "\n".join(lines) + _footer(meta)
+
+
+def _footer(meta: dict[str, Any]) -> str:
+    return (
+        "\n---\n"
+        f"_Generated by Kiseki ({meta.get('source', 'kiseki.konnektr.io')}) on "
+        f"{meta['generated_at']}. Place data: {ATTRIBUTION['place_data']}. "
+        "No place identifiers are included; verify access and hours before "
+        "travelling._\n"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Handlers (wired in main.py)
+# ---------------------------------------------------------------------------
+
+
+def _client_of(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip() or "unknown"
+    return request.client.host if request.client else "unknown"
+
+
+def _paywall_meta(tool: str, *, price: str | None) -> dict[str, Any]:
+    return {
+        "tool": tool,
+        "model": TOOLS_MODEL,
+        "payment": {
+            "scheme": "exact",
+            "network": X402_NETWORK,
+            "price": price,
+        }
+        if price
+        else None,
+    }
+
+
+def run_itinerary(brief: ItineraryBrief, request: Request) -> dict[str, Any]:
+    """Cheap tier: a day-grouped itinerary, no dates and no admin."""
+    _require_ready()
+    if not allow("tools:itinerary", _client_of(request), limit=6, window=60.0):
+        raise HTTPException(status_code=429, detail="Too many requests")
+    prompt = _brief_prompt(brief, with_dates=False) + _ITINERARY_SHAPE
+    document, _ = _generate(
+        prompt,
+        lambda doc: validate_itinerary(doc, expect_days=brief.days),
+        max_tokens=2_400,
+    )
+    lookups = _ground_places(document)
+    meta = _paywall_meta("itinerary", price=X402_PRICE_ITINERARY)
+    meta.update(
+        {
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "days": len(document.get("days") or []),
+            "places": sum(1 for _ in _iter_places(document)),
+            "place_lookups": lookups,
+            "attribution": ATTRIBUTION,
+        }
+    )
+    return {"markdown": render_itinerary(document, meta=meta), "meta": meta}
+
+
+def run_trip(brief: TripBrief, request: Request) -> dict[str, Any]:
+    """Expensive tier: a dated day/block plan plus its markdown rendering."""
+    _require_ready()
+    if not allow("tools:trip", _client_of(request), limit=2, window=60.0):
+        raise HTTPException(status_code=429, detail="Too many requests")
+    prompt = _brief_prompt(brief, with_dates=True) + _TRIP_SHAPE
+    document, _ = _generate(
+        prompt,
+        lambda doc: validate_trip(doc, brief=brief),
+        max_tokens=6_000,
+    )
+    lookups = _ground_places(document)
+    meta = _paywall_meta("trip", price=X402_PRICE_TRIP)
+    meta.update(
+        {
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "start_date": brief.start_date.isoformat(),
+            "days": len(document.get("days") or []),
+            "places": sum(1 for _ in _iter_places(document)),
+            "place_lookups": lookups,
+            "attribution": ATTRIBUTION,
+        }
+    )
+    return {
+        "markdown": render_trip(document, meta=meta),
+        "plan": document,
+        "meta": meta,
+    }
+
+
+# ---------------------------------------------------------------------------
+# x402 gate
+# ---------------------------------------------------------------------------
+
+
+def install_payment_gate(app) -> bool:
+    """Attach the x402 middleware to the two tool routes.
+
+    Returns False (and leaves the app untouched) when ``X402_PAY_TO`` is
+    unset — the handlers still refuse to run via :func:`_require_ready`, so an
+    unconfigured deployment can never serve the tools for free.
+
+    The import lives here rather than at module scope so a deployment without
+    the optional package still boots (and answers 503), instead of failing to
+    start the whole app.
+    """
+    if not X402_PAY_TO:
+        return False
+    try:
+        from x402.http import HTTPFacilitatorClient, PaymentOption
+        from x402.http.middleware.fastapi import PaymentMiddlewareASGI
+        from x402.http.types import RouteConfig
+        from x402.mechanisms.evm.exact import ExactEvmServerScheme
+        from x402.server import x402ResourceServer
+    except ImportError:  # pragma: no cover - deployment without the extra
+        return False
+
+    # The dict form of FacilitatorConfig accepts `create_headers`, which is the
+    # supported hook for facilitators that authenticate (CDP). The token rides
+    # verify *and* settle through it; nothing is logged.
+    config: dict = {"url": X402_FACILITATOR_URL}
+    if X402_FACILITATOR_TOKEN:
+        token = X402_FACILITATOR_TOKEN
+        config["create_headers"] = lambda: {"Authorization": f"Bearer {token}"}
+    facilitator = HTTPFacilitatorClient(config)
+    server = x402ResourceServer(facilitator)
+    server.register(X402_NETWORK, ExactEvmServerScheme())
+
+    routes = {
+        f"POST {ROUTE_ITINERARY}": RouteConfig(
+            accepts=[
+                PaymentOption(
+                    scheme="exact",
+                    price=X402_PRICE_ITINERARY,
+                    network=X402_NETWORK,
+                    pay_to=X402_PAY_TO,
+                )
+            ],
+            description=(
+                "Kiseki itinerary: a prompt/region -> markdown itinerary with "
+                "real places, no dates and no todos."
+            ),
+            mime_type="application/json",
+            service_name="kiseki-tools",
+            tags=["travel", "itinerary", "markdown"],
+        ),
+        f"POST {ROUTE_TRIP}": RouteConfig(
+            accepts=[
+                PaymentOption(
+                    scheme="exact",
+                    price=X402_PRICE_TRIP,
+                    network=X402_NETWORK,
+                    pay_to=X402_PAY_TO,
+                )
+            ],
+            description=(
+                "Kiseki trip: a brief with dates -> full day/block plan plus "
+                "markdown (dates, places, pre-trip todos)."
+            ),
+            mime_type="application/json",
+            service_name="kiseki-tools",
+            tags=["travel", "trip", "markdown"],
+        ),
+    }
+    app.add_middleware(PaymentMiddlewareASGI, routes=routes, server=server)
+    return True
+
+
+def gate_status() -> dict[str, Any]:
+    """Read-only description used by /api/tools/status and the docs."""
+    return {
+        "ready": tools_ready(),
+        "model": TOOLS_MODEL if TOOLS_MODEL_KEY else None,
+        "payment": {
+            "configured": bool(X402_PAY_TO),
+            "network": X402_NETWORK,
+            "facilitator": X402_FACILITATOR_URL,
+            "prices": {"itinerary": X402_PRICE_ITINERARY, "trip": X402_PRICE_TRIP},
+        },
+    }
+
+
+def reset_rate_limits() -> None:  # pragma: no cover - test seam
+    """Clear the in-process limiter (tests only)."""
+    from .ratelimit import reset
+
+    reset()
