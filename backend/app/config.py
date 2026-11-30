@@ -189,24 +189,21 @@ STRAVA_COOKIE_SECRET = os.environ.get("STRAVA_COOKIE_SECRET", "")
 TOOLS_MODEL_URL = os.environ.get(
     "KISEKI_TOOLS_MODEL_URL", "https://opencode.ai/zen/go/v1"
 ).rstrip("/")
-# A cheap in-plan model is deliberate (Niko, 2026-11-29): the value of these
+# A cheap, in-plan model is deliberate (Niko, 2026-11-29): the value of these
 # tools is Kiseki's grounding + validation, not the model. Keep it in config so
 # the model can be swapped without touching code.
 #
-# Measured on OpenCode Go (2026-11-29, this exact prompt): hy4-flash-free spends
-# its entire max_tokens budget on hidden reasoning and returns EMPTY content at
-# 2 400 and at 8 000 tokens; deepseek-v4.1-flash truncated at 4 000. glm-5.3-flash
-# answers in ~19 s with 0 reasoning tokens — hence the default. Do not "fix" an
-# empty answer by raising max_tokens on a reasoning model.
-TOOLS_MODEL = os.environ.get("KISEKI_TOOLS_MODEL", "hy4-flash-free")
-# Budgets, not style: hy4-flash-free is a REASONING model that spends ~7-8k
-# tokens thinking before it writes the answer. Measured 2026-11-29: at 2 400
-# max_tokens the answer is EMPTY (the whole budget went to reasoning); at
-# 16 000 it returns the full ~3.5k-char plan in ~50 s. Never lower these.
-# 24k/40k rather than the observed 9-10k: one measured run at a 16k budget
-# burned the whole allowance on reasoning and returned nothing, so the budget
-# carries headroom for a bad roll. The model is free on this plan, so the only
-# cost of that headroom is latency, and the retry covers the rare empty answer.
+# Measured on OpenCode Go (2026-11-29): hy4-flash-free spent its entire max_tokens
+# budget on hidden reasoning and returned EMPTY content at 2 400 and at 8 000
+# tokens; glm-5.3-flash answers in ~19 s with 0 reasoning tokens.
+#
+# 2026-11-30: hy4-flash-free was RETIRED by the provider. A direct call now answers
+# HTTP 410 ``ModelDeprecated`` ("Use hy4-flash instead") on every request, so the
+# free generator is gone and any deployment still pointed at it answers 502 to
+# paying buyers. deepseek-v4.1-flash is the replacement: paid, but ~$0.12/$0.48 per
+# 1M in/out, i.e. a few cents for a full plan. Do not "fix" an empty answer by
+# raising max_tokens on a reasoning model — the budget below is for reasoning.
+TOOLS_MODEL = os.environ.get("KISEKI_TOOLS_MODEL", "deepseek-v4.1-flash")
 TOOLS_MAX_TOKENS_ITINERARY = int(os.environ.get("KISEKI_TOOLS_MAX_TOKENS_ITINERARY", "24000"))
 TOOLS_MAX_TOKENS_TRIP = int(os.environ.get("KISEKI_TOOLS_MAX_TOKENS_TRIP", "40000"))
 TOOLS_MODEL_KEY = os.environ.get("KISEKI_TOOLS_MODEL_KEY", "")
