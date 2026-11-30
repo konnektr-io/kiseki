@@ -73,6 +73,28 @@ minted.
 `GET /api/tools/status` is free and read-only: readiness, network, facilitator and
 prices. It never exposes the credential.
 
+## Discovery: a `GET` on either tool URL shows the offer
+
+The resource URL is the only handle an agent has on a tool, and the first thing a
+crawler — or a human clicking the link — sends is a plain `GET`. That used to answer
+`404 {"detail": "Not Found"}`, which is indistinguishable from a tool that does not
+exist, and kept the route out of catalogue indexing ([#483](https://github.com/konnektr-io/kiseki/issues/483)).
+Both tool paths are now registered for `GET` as well:
+
+| Request | Answer |
+|---|---|
+| `GET` (no payment, non-browser) | `402` + the **same** `PAYMENT-REQUIRED` challenge a `POST` gets, plus a JSON body naming the `POST` + `PAYMENT-SIGNATURE` retry and linking `/docs`, `/openapi.json`, `/api/tools/status` |
+| `GET` from a browser (`text/html` + `Mozilla`) | `402` + the x402 paywall page, so a human who opens the link sees a price, not a dead end |
+| `GET` **with** a signed payment | `405` + `Allow: POST` — a GET produces no document |
+| `POST` | unchanged: `402`, then the sold document |
+
+The offer is not a second implementation: the `GET` and the `POST` are two keys over
+**one** `RouteConfig`, so the challenge bytes are identical (verified by comparing the
+`PAYMENT-REQUIRED` header of both verbs). And a discovery probe is never charged — the
+middleware cancels settlement on any response `>= 400`, so the `405` of a paid `GET`
+settles nothing (measured against a facilitator stub: `verify` 1, `settle` 0).
+`GET /api/tools/status` stays free.
+
 The `resource.url` in the challenge is pinned to `PUBLIC_BASE_URL` rather than derived
 from the request: behind Envoy the request arrives as plain HTTP, and a challenge that
 advertises `http://` while the buyer called `https://` is a mismatched offer (reported by
@@ -82,6 +104,7 @@ Tallow 2026-11-29 from the live `PAYMENT-REQUIRED` bytes).
 
 1. Buyer `POST`s the brief without payment → `402` + `PAYMENT-REQUIRED` header
    (base64 JSON, x402 v2) describing the exact amount, asset, network and `payTo`.
+   A `GET` on the same URL answers the same challenge (discovery — see above).
 2. Buyer signs the payment and retries with `PAYMENT-SIGNATURE`.
 3. The x402 middleware asks the facilitator to `verify`, runs the handler, then asks
    it to `settle`; the response carries `PAYMENT-RESPONSE`.

@@ -156,10 +156,14 @@ from .ratelimit import allow
 from .tools import (
     GenerationError,
     ItineraryBrief,
+    ROUTE_ITINERARY,
+    ROUTE_STATUS,
+    ROUTE_TRIP,
     ToolsUnavailable,
     TripBrief,
     gate_status,
     install_payment_gate,
+    method_not_allowed_body,
     run_itinerary,
     run_trip,
 )
@@ -3633,13 +3637,55 @@ def strava_trip_import(
 # x402 middleware below protects only these two. The gate is fail-closed — with
 # X402_PAY_TO unset install_payment_gate() does nothing and the handlers answer
 # 503, so no configuration serves the tools for free.
-@app.get("/api/tools/status", tags=["tools"])
+@app.get(ROUTE_STATUS, tags=["tools"])
 def tools_status() -> dict[str, Any]:
     """Read-only readiness of the paid tools (no secrets, no prices hidden)."""
     return gate_status()
 
 
-@app.post("/api/tools/itinerary", tags=["tools"])
+# Discovery (#483): an agent's only handle on a paid tool is its resource URL,
+# and the first thing a crawler — or a human clicking the link — does is a plain
+# GET. FastAPI alone answers that with a bare 404, which reads as a dead URL and
+# keeps the tool out of catalogue indexing. The two GET routes below exist so the
+# path family answers *something* honest, and the x402 middleware (installed
+# after them) answers an unpaid GET with the same 402 challenge a POST gets.
+# Nothing here is a second implementation of the offer: the terms come from the
+# signed ``PAYMENT-REQUIRED`` header the SDK builds, and this only points at the
+# method that sells. A GET that arrives *with* a verified payment reaches these
+# handlers, which answer 405 — the middleware cancels settlement on any >= 400
+# response, so a discovery probe is never charged.
+def _tools_wrong_method(path: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=405,
+        headers={"Allow": "POST"},
+        content=method_not_allowed_body(path),
+    )
+
+
+_TOOL_GET_RESPONSES: dict[int | str, dict[str, Any]] = {
+    402: {
+        "description": (
+            "Unpaid: the x402 offer for this tool, in the PAYMENT-REQUIRED "
+            "header. Retry the same URL as POST with a signed payment."
+        )
+    },
+    405: {"description": "GET is discovery only — this tool is sold per POST."},
+}
+
+
+@app.get(ROUTE_ITINERARY, tags=["tools"], responses=_TOOL_GET_RESPONSES)
+def tools_itinerary_discovery() -> JSONResponse:
+    """Discovery only: the itinerary tool is sold per ``POST`` (#483)."""
+    return _tools_wrong_method(ROUTE_ITINERARY)
+
+
+@app.get(ROUTE_TRIP, tags=["tools"], responses=_TOOL_GET_RESPONSES)
+def tools_trip_discovery() -> JSONResponse:
+    """Discovery only: the trip tool is sold per ``POST`` (#483)."""
+    return _tools_wrong_method(ROUTE_TRIP)
+
+
+@app.post(ROUTE_ITINERARY, tags=["tools"])
 def tools_itinerary(brief: ItineraryBrief, request: Request) -> dict[str, Any]:
     """Cheap tier: brief -> day-grouped POI itinerary in markdown (no dates)."""
     try:
@@ -3650,7 +3696,7 @@ def tools_itinerary(brief: ItineraryBrief, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-@app.post("/api/tools/trip", tags=["tools"])
+@app.post(ROUTE_TRIP, tags=["tools"])
 def tools_trip(brief: TripBrief, request: Request) -> dict[str, Any]:
     """Expensive tier: dated brief -> day/block plan + markdown."""
     try:
