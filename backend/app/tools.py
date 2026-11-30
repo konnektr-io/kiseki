@@ -30,10 +30,13 @@ Licence rules (Niko, 2026-11-29 — docs/agent-tools-x402.md):
 
 The value of these tools is not the model: it is the grounding (real places,
 real coordinates) plus the validator, which rejects invented or non-consecutive
-plans. A free model is therefore an acceptable generator — it proposes, Kiseki
-checks. The default (hy4-flash-free) is a reasoning model: it needs a large
+plans. A model is therefore an acceptable generator — it proposes, Kiseki
+checks. The default (deepseek-v4.1-flash) is a reasoning model: it needs a large
 max_tokens budget or it spends the whole allowance thinking and returns an empty
 answer (measured 2026-11-29), which is why the budgets below are generous.
+
+The free lane is gone: ``hy4-flash-free`` answered HTTP 410 ``ModelDeprecated``
+on 2026-11-30, so the generator is now a paid model (a few cents per plan).
 """
 
 from __future__ import annotations
@@ -197,6 +200,15 @@ class GenerationError(RuntimeError):
     """The model produced something the validator refused twice."""
 
 
+class ModelUnavailable(GenerationError):
+    """The provider refused the model itself (retired id, revoked access).
+
+    Retrying is pointless and doubles the outage: the same request fails the same
+    way. It is named separately so the operator sees "the model is gone", not a
+    generic validation failure.
+    """
+
+
 # ---------------------------------------------------------------------------
 # Request models
 # ---------------------------------------------------------------------------
@@ -295,6 +307,19 @@ def _model_call(user: str, *, max_tokens: int) -> str:
     except httpx.HTTPError as exc:  # network, timeout, DNS
         raise GenerationError(f"model request failed: {type(exc).__name__}") from exc
     if response.status_code != 200:
+        # 404/410 means the provider refused the MODEL, not this plan. hy4-flash-free
+        # was retired this way on 2026-11-30 (410 ModelDeprecated, "Use hy4-flash
+        # instead"): every call failed identically until the default was changed.
+        if response.status_code in (404, 410):
+            detail = ""
+            try:
+                detail = str((response.json().get("error") or {}).get("message") or "")
+            except (ValueError, AttributeError, TypeError):
+                pass
+            raise ModelUnavailable(
+                f"model {TOOLS_MODEL!r} is unavailable (HTTP {response.status_code})"
+                + (f": {detail[:200]}" if detail else "")
+            )
         raise GenerationError(f"model answered {response.status_code}")
     try:
         body = response.json()
@@ -344,7 +369,12 @@ def _generate(
     prompt = user_prompt
     problems: list[str] = []
     for _ in range(2):
-        raw = _model_call(prompt, max_tokens=max_tokens)
+        try:
+            raw = _model_call(prompt, max_tokens=max_tokens)
+        except ModelUnavailable:
+            # A retired model id fails every call the same way; a retry only doubles
+            # the latency before the same 502 reaches the buyer.
+            raise
         document = _json_object(raw)
         problems = validate(document)
         if not problems:

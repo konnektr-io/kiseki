@@ -207,6 +207,59 @@ def test_retry_recovers(monkeypatch):
     assert "Day 3" in response.json()["markdown"]
 
 
+def test_retired_model_is_not_retried(monkeypatch):
+    """A provider-side 410 means the model id is gone: one call, then a 502.
+
+    hy4-flash-free answered exactly this on 2026-11-30. Retrying spends the same
+    minute twice and still fails, so the retired model must surface immediately.
+    """
+    calls = {"n": 0}
+
+    def retired(*_args, **_kwargs):
+        calls["n"] += 1
+        raise tools.ModelUnavailable("model 'hy4-flash-free' is unavailable (HTTP 410)")
+
+    monkeypatch.setattr(tools, "_model_call", retired)
+    response = client.post("/api/tools/itinerary", json=BRIEF)
+    assert response.status_code == 502
+    assert calls["n"] == 1
+
+
+def test_deprecated_model_body_is_named(monkeypatch):
+    """410 carries the provider's reason; the operator must see it, not "answered 410"."""
+
+    class _Response:
+        status_code = 410
+
+        def json(self):
+            return {
+                "error": {
+                    "type": "ModelDeprecated",
+                    "message": "Model hy4-flash-free has been deprecated. Use hy4-flash instead.",
+                }
+            }
+
+    class _Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def post(self, *_args, **_kwargs):
+            return _Response()
+
+    monkeypatch.setattr(tools, "TOOLS_MODEL_KEY", "test-key")
+    monkeypatch.setattr(tools, "TOOLS_MODEL", "hy4-flash-free")
+    monkeypatch.setattr(tools.httpx, "Client", lambda *_a, **_k: _Client())
+
+    with pytest.raises(tools.ModelUnavailable) as caught:
+        tools._model_call("plan something", max_tokens=64)
+    message = str(caught.value)
+    assert "hy4-flash-free" in message
+    assert "deprecated" in message
+
+
 def test_place_lookups_are_capped(monkeypatch):
     lookups = {"n": 0}
 

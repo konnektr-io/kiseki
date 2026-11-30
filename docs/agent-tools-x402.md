@@ -42,7 +42,7 @@ Cheap tier response (`$0.50`, place lookups capped at 8; this is a real run, com
   "markdown": "# Four days in northern Iceland\n...",
   "meta": {
     "tool": "itinerary",
-    "model": "hy4-flash-free",
+    "model": "deepseek-v4.1-flash",
     "payment": {"scheme": "exact", "network": "eip155:8453", "price": "$0.50"},
     "generated_at": "2026-11-29T18:00:00+00:00",
     "days": 4,
@@ -122,7 +122,7 @@ Config (all optional; **absent = closed**):
 | `X402_CDP_KEY_FILE` | `/var/run/secrets/kiseki/cdp-key.json` | Mounted CDP Secret key; absent ⇒ CDP not used. Never committed |
 | `X402_PRICE_ITINERARY` / `X402_PRICE_TRIP` | `$0.50` / `$2.00` | x402 money strings |
 | `KISEKI_TOOLS_MODEL_KEY` | *(unset)* | Unset ⇒ 503 (no free path) |
-| `KISEKI_TOOLS_MODEL` | `hy4-flash-free` | Reasoning model — large budget required (below) |
+| `KISEKI_TOOLS_MODEL` | `deepseek-v4.1-flash` | Paid reasoning model — large budget required (below) |
 | `KISEKI_TOOLS_MODEL_URL` | `https://opencode.ai/zen/go/v1` | OpenAI-compatible |
 | `KISEKI_TOOLS_LOOKUPS_ITINERARY` / `_TRIP` | `8` / `12` | Hard caps — these are the cost ceiling |
 
@@ -143,13 +143,20 @@ Measured on OpenCode Go against this exact prompt (2026-11-29):
 | `deepseek-v4.1-flash` @ 4 000 | truncated (309 chars, 3 930 reasoning tokens) |
 | `glm-5.3-flash` @ 4 000 | works, no reasoning, 18.5 s — but bills the plan |
 
-So: **hy4-flash-free is fine — it just needs a large budget.** It is a reasoning
-model and spends 7–10k tokens thinking before it writes; at a small `max_tokens`
-the answer is silently empty. Budgets are therefore 24 000 (itinerary) and
-40 000 (trip), with a 180 s read timeout. One measured 16 000-budget run still
-burned the whole allowance and returned nothing, so the budget carries headroom
-and `_generate` retries once. The value is Kiseki's validator, not the model's
-deliberation; the model id is configuration.
+The free lane did not survive: on **2026-11-30** `hy4-flash-free` answered
+**HTTP 410 `ModelDeprecated`** ("Model hy4-flash-free has been deprecated. Use
+hy4-flash instead") on every call, with or without a session header. A
+deployment still pointing at it answers `502` to paying buyers, so the default
+is now **`deepseek-v4.1-flash`** — paid, but ~$0.12 / $0.48 per 1M in/out
+tokens, i.e. a few cents for a whole plan.
+
+`deepseek-v4.1-flash` is still a reasoning model and spends 4–10k tokens
+thinking before it writes; at a small `max_tokens` the answer is silently
+truncated or empty. Budgets are therefore 24 000 (itinerary) and 40 000 (trip),
+with a 180 s read timeout, and `_generate` retries once on a validation failure.
+A retired model id is **not** retried: `_model_call` raises `ModelUnavailable`
+on 404/410 and the route fails once instead of calling twice. The value is
+Kiseki's validator, not the model's deliberation; the model id is configuration.
 
 ## Licence rules (why the output looks like this)
 
@@ -177,7 +184,9 @@ and the failure is silent — the document is still a document.
 
 Marginal cost is one model call plus the Places lookups:
 
-* model: `hy4-flash-free` on the flat OpenCode Go plan — **$0** marginal
+* model: `deepseek-v4.1-flash` at $0.12 / $0.48 per 1M in/out tokens — a full
+  itinerary is **≈$0.005** in answer tokens plus reasoning, a trip well under
+  **$0.03**
 * Places API Text Search (Pro), which is the SKU this field mask bills:
   **$32.00 / 1 000 requests = $0.032 each** (5 000 free per month)
 * worst case per call: itinerary 8 × $0.032 = **$0.256**, trip 12 × $0.032 = **$0.384**
