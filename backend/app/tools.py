@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -76,6 +77,11 @@ from .ratelimit import allow
 #: public trip routes must never become the paid artefact.
 ROUTE_ITINERARY = "/api/tools/itinerary"
 ROUTE_TRIP = "/api/tools/trip"
+ROUTE_STATUS = "/api/tools/status"
+
+#: The two free documents a discovery answer points at (both public, keyless).
+DOCS_PATH = "/docs"
+OPENAPI_PATH = "/openapi.json"
 
 MAX_DAYS_ITINERARY = 14
 MAX_DAYS_TRIP = 30
@@ -102,6 +108,85 @@ def public_resource(path: str) -> str:
     Tallow after reading the live PAYMENT-REQUIRED bytes).
     """
     return f"{PUBLIC_BASE_URL}{path}"
+
+
+# ---------------------------------------------------------------------------
+# Discovery (#483) — a GET on a paid path must not read as a dead URL
+# ---------------------------------------------------------------------------
+# An agent's only handle on a tool is its resource URL, and the first thing a
+# crawler (or a human clicking the link) does is a plain ``GET``. Answered by
+# FastAPI alone that was a bare 404 — indistinguishable from a tool that does
+# not exist — even though the payment contract was live. So both tool paths are
+# registered for ``GET`` as well: the x402 middleware answers an unpaid GET with
+# *the same* challenge object a POST gets (same price, network, ``payTo``,
+# ``resource`` — one ``RouteConfig`` shared by both verbs, not a copy), plus the
+# one-sentence hint below. A GET that arrives *with* a payment is handled by the
+# app (``main.tools_itinerary_discovery``) as ``405`` + ``Allow: POST``; the
+# middleware cancels settlement on any response ``>= 400``, so a discovery probe
+# is never charged.
+
+UNPAID_HINT = (
+    "Paid tool: retry this URL as POST with a signed x402 payment "
+    "(the PAYMENT-SIGNATURE header). A GET only returns this offer."
+)
+
+PAID_GET_HINT = (
+    "This paid tool is sold per POST: send the brief as a POST body with the "
+    "PAYMENT-SIGNATURE header. A GET produces no document, and was not charged."
+)
+
+
+def discovery_terms(path: str) -> dict[str, Any]:
+    """The free pointers every discovery answer carries, from one place."""
+    return {
+        "resource": public_resource(path),
+        "method": "POST",
+        "status": ROUTE_STATUS,
+        "docs": DOCS_PATH,
+        "openapi": OPENAPI_PATH,
+    }
+
+
+@dataclass(frozen=True)
+class UnpaidChallenge:
+    """Body of the unpaid ``402`` — duck-types the SDK's ``HTTPResponseBody``."""
+
+    content_type: str
+    body: dict[str, Any]
+
+
+def unpaid_challenge(context: Any) -> UnpaidChallenge:
+    """The ``402`` body the middleware serves for an unpaid call (#483).
+
+    Called for every unpaid request on a tool path, whatever its verb, so the
+    discovery answer and the buyer's offer are one body: the terms themselves
+    travel in ``PAYMENT-REQUIRED`` (built by the SDK from the same
+    ``RouteConfig``), this only says what to do next.
+    """
+    path = getattr(context, "path", "") or ""
+    return UnpaidChallenge(
+        content_type="application/json",
+        body={
+            "error": "Payment required",
+            "hint": UNPAID_HINT,
+            **discovery_terms(path),
+        },
+    )
+
+
+def method_not_allowed_body(path: str) -> dict[str, Any]:
+    """Body for a GET that got *through* the gate: nothing to serve, POST it.
+
+    Only reachable with a verified payment (the middleware answers the unpaid
+    case), and the middleware cancels settlement on a ``>= 400`` response, so
+    this is the honest answer to a discovery probe that paid by mistake.
+    """
+    return {
+        "detail": "Method Not Allowed",
+        "allow": "POST",
+        "hint": PAID_GET_HINT,
+        **discovery_terms(path),
+    }
 
 
 class ToolsUnavailable(RuntimeError):
@@ -676,6 +761,63 @@ def run_trip(brief: TripBrief, request: Request) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def gate_routes() -> dict[str, Any]:
+    """The x402 route map — POST sells each tool, GET is its discovery probe.
+
+    One ``RouteConfig`` per path, referenced under both verbs: the offer an
+    unpaid GET is answered with is the *same object* the POST challenge is built
+    from (price, network, ``payTo``, ``resource``), so the two can never drift
+    (#483). Raises ``ImportError`` without the optional x402 extra.
+    """
+    from x402.http import PaymentOption
+    from x402.http.types import RouteConfig
+
+    itinerary = RouteConfig(
+        accepts=[
+            PaymentOption(
+                scheme="exact",
+                price=X402_PRICE_ITINERARY,
+                network=X402_NETWORK,
+                pay_to=X402_PAY_TO,
+            )
+        ],
+        resource=public_resource(ROUTE_ITINERARY),
+        description=(
+            "Kiseki itinerary: a prompt/region -> markdown itinerary with "
+            "real places, no dates and no todos."
+        ),
+        mime_type="application/json",
+        service_name="kiseki-tools",
+        tags=["travel", "itinerary", "markdown"],
+        unpaid_response_body=unpaid_challenge,
+    )
+    trip = RouteConfig(
+        accepts=[
+            PaymentOption(
+                scheme="exact",
+                price=X402_PRICE_TRIP,
+                network=X402_NETWORK,
+                pay_to=X402_PAY_TO,
+            )
+        ],
+        resource=public_resource(ROUTE_TRIP),
+        description=(
+            "Kiseki trip: a brief with dates -> full day/block plan plus "
+            "markdown (dates, places, pre-trip todos)."
+        ),
+        mime_type="application/json",
+        service_name="kiseki-tools",
+        tags=["travel", "trip", "markdown"],
+        unpaid_response_body=unpaid_challenge,
+    )
+    return {
+        f"POST {ROUTE_ITINERARY}": itinerary,
+        f"POST {ROUTE_TRIP}": trip,
+        f"GET {ROUTE_ITINERARY}": itinerary,
+        f"GET {ROUTE_TRIP}": trip,
+    }
+
+
 def install_payment_gate(app) -> bool:
     """Attach the x402 middleware to the two tool routes.
 
@@ -691,11 +833,12 @@ def install_payment_gate(app) -> bool:
     if not X402_PAY_TO:
         return False
     try:
-        from x402.http import FacilitatorConfig, HTTPFacilitatorClient, PaymentOption
+        from x402.http import FacilitatorConfig, HTTPFacilitatorClient
         from x402.http.middleware.fastapi import PaymentMiddlewareASGI
-        from x402.http.types import RouteConfig
         from x402.mechanisms.evm.exact import ExactEvmServerScheme
         from x402.server import x402ResourceServer
+
+        routes = gate_routes()
     except ImportError:  # pragma: no cover - deployment without the extra
         return False
 
@@ -726,44 +869,6 @@ def install_payment_gate(app) -> bool:
     server = x402ResourceServer(facilitator)
     server.register(X402_NETWORK, ExactEvmServerScheme())
 
-    routes = {
-        f"POST {ROUTE_ITINERARY}": RouteConfig(
-            accepts=[
-                PaymentOption(
-                    scheme="exact",
-                    price=X402_PRICE_ITINERARY,
-                    network=X402_NETWORK,
-                    pay_to=X402_PAY_TO,
-                )
-            ],
-            resource=public_resource(ROUTE_ITINERARY),
-            description=(
-                "Kiseki itinerary: a prompt/region -> markdown itinerary with "
-                "real places, no dates and no todos."
-            ),
-            mime_type="application/json",
-            service_name="kiseki-tools",
-            tags=["travel", "itinerary", "markdown"],
-        ),
-        f"POST {ROUTE_TRIP}": RouteConfig(
-            accepts=[
-                PaymentOption(
-                    scheme="exact",
-                    price=X402_PRICE_TRIP,
-                    network=X402_NETWORK,
-                    pay_to=X402_PAY_TO,
-                )
-            ],
-            resource=public_resource(ROUTE_TRIP),
-            description=(
-                "Kiseki trip: a brief with dates -> full day/block plan plus "
-                "markdown (dates, places, pre-trip todos)."
-            ),
-            mime_type="application/json",
-            service_name="kiseki-tools",
-            tags=["travel", "trip", "markdown"],
-        ),
-    }
     try:
         app.add_middleware(PaymentMiddlewareASGI, routes=routes, server=server)
     except Exception as exc:  # pragma: no cover - middleware/SDK failure

@@ -483,3 +483,101 @@ def test_doc_trip_example_is_a_real_generation(monkeypatch):
     # "the same meta shape ... an extra start_date"
     assert set(result["meta"]) - set(example["meta"]) == {"start_date"}
     assert result["meta"]["start_date"] == "2027-02-15"
+
+
+# ---------------------------------------------------------------------------
+# Discovery (#483) — GET on a paid path must not read as a dead URL
+# ---------------------------------------------------------------------------
+
+
+def _gate_is_installed() -> bool:
+    """Is the x402 middleware on this import of the app?
+
+    The gate is installed at import time from the environment, so CI (unset)
+    has no middleware and a developer shell that exports ``X402_PAY_TO`` does.
+    A GET must be discoverable either way — only the status code differs.
+    """
+    return any(
+        getattr(getattr(item, "cls", None), "__name__", "") == "PaymentMiddlewareASGI"
+        for item in app.user_middleware
+    )
+
+
+def test_get_on_a_paid_path_is_discovery_not_404():
+    """A crawler's plain GET must not read as a tool that does not exist."""
+    for path in (tools.ROUTE_ITINERARY, tools.ROUTE_TRIP):
+        response = client.get(path)
+        if _gate_is_installed():
+            # The middleware answers the unpaid GET with the same offer a POST
+            # gets — the resource is discoverable exactly where people look.
+            assert response.status_code == 402, response.text
+            assert response.headers.get("payment-required"), "challenge header missing"
+            assert response.json()["method"] == "POST"
+            continue
+        # No middleware (the suite's own configuration): the app must still
+        # answer the GET honestly instead of letting the SPA catch-all 404 it.
+        assert response.status_code == 405, response.text
+        assert response.headers["allow"] == "POST"
+        body = response.json()
+        assert body["detail"] == "Method Not Allowed"
+        assert body["method"] == "POST"
+        assert body["resource"] == tools.public_resource(path)
+        assert body["status"] == tools.ROUTE_STATUS
+        assert body["docs"] == tools.DOCS_PATH
+        assert body["openapi"] == tools.OPENAPI_PATH
+        assert "POST" in body["hint"]
+
+
+def test_status_stays_free_and_readable():
+    """The discovery GET must not turn the one free route into a paid one."""
+    response = client.get(tools.ROUTE_STATUS)
+    assert response.status_code == 200
+    assert response.json()["ready"] is True
+
+
+def test_openapi_documents_the_discovery_get():
+    """`/openapi.json` is one of the two links the 405 body points at."""
+    schema = client.get("/openapi.json").json()
+    for path in (tools.ROUTE_ITINERARY, tools.ROUTE_TRIP):
+        operations = schema["paths"][path]
+        assert {"get", "post"} <= set(operations), operations
+        assert {"402", "405"} <= set(operations["get"]["responses"])
+
+
+def test_gate_registers_get_with_the_same_offer_as_post():
+    """One ``RouteConfig`` per path serves both verbs — the offer cannot drift."""
+    pytest.importorskip("x402")
+    routes = tools.gate_routes()
+    assert set(routes) == {
+        f"POST {tools.ROUTE_ITINERARY}",
+        f"POST {tools.ROUTE_TRIP}",
+        f"GET {tools.ROUTE_ITINERARY}",
+        f"GET {tools.ROUTE_TRIP}",
+    }
+    for path in (tools.ROUTE_ITINERARY, tools.ROUTE_TRIP):
+        assert routes[f"GET {path}"] is routes[f"POST {path}"], (
+            "the discovery GET must reuse the POST's offer, not a copy of it"
+        )
+        config = routes[f"POST {path}"]
+        assert config.resource == tools.public_resource(path)
+        assert config.unpaid_response_body is tools.unpaid_challenge
+
+
+def test_discovery_bodies_point_at_post_and_the_free_documents():
+    class _UnpaidContext:
+        path = tools.ROUTE_TRIP
+        method = "GET"
+
+    unpaid = tools.unpaid_challenge(_UnpaidContext())
+    assert unpaid.content_type == "application/json"
+    assert unpaid.body["error"] == "Payment required"
+    assert unpaid.body["method"] == "POST"
+    assert unpaid.body["resource"] == tools.public_resource(tools.ROUTE_TRIP)
+    assert tools.ROUTE_STATUS in unpaid.body.values()
+    assert "PAYMENT-SIGNATURE" in unpaid.body["hint"]
+
+    paid = tools.method_not_allowed_body(tools.ROUTE_TRIP)
+    assert paid["allow"] == "POST"
+    assert paid["docs"] == tools.DOCS_PATH
+    assert paid["openapi"] == tools.OPENAPI_PATH
+    assert "not charged" in paid["hint"]
