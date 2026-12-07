@@ -29,10 +29,13 @@ dependencies = [
     # (fitparse 1.2.0 drops the `split` messages that carry the labels).
     "garmin-fit-sdk>=21.214.0",
     # Paid agent tools (#477): x402 per-request payments on the two
-    # /api/tools/* endpoints. Server + EVM extras only — no buyer-side or
-    # framework extras, and the import is lazy so a build without it still
-    # boots and answers 503 instead of taking the whole app down.
-    "x402[fastapi,evm]>=2.29.0,<3",
+    # /api/tools/* endpoints. Server + EVM extras only — no buyer-side extras,
+    # and the import is lazy so a build without it still boots and answers 503
+    # instead of taking the whole app down.
+    # `extensions` is required for Bazaar discovery (#487): the middleware
+    # validates the advertised input schema with jsonschema, and without it the
+    # extension import fails, which would leave the gate uninstalled (503).
+    "x402[fastapi,evm,extensions]>=2.29.0,<3",
 ]
 
 [build-system]

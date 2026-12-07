@@ -156,16 +156,21 @@ from .ratelimit import allow
 from .tools import (
     GenerationError,
     ItineraryBrief,
+    LLMS_PATH,
     ROUTE_ITINERARY,
     ROUTE_STATUS,
     ROUTE_TRIP,
     ToolsUnavailable,
     TripBrief,
+    WELL_KNOWN_X402_PATH,
     gate_status,
     install_payment_gate,
+    llms_txt,
     method_not_allowed_body,
+    payment_info_for,
     run_itinerary,
     run_trip,
+    well_known_x402,
 )
 from .pdf import render_booklet_pdf
 from .tricount import TriCountError, fetch_snapshot
@@ -3643,6 +3648,44 @@ def tools_status() -> dict[str, Any]:
     return gate_status()
 
 
+# Discovery surface (#487): the front door is a human marketing page, so an
+# agent that lands on "/" learns nothing about the paid tools. These two free
+# documents are registered unconditionally (not behind the optional static
+# build) and come from the same constants the x402 gate signs — a price change
+# moves all three together.
+@app.get(LLMS_PATH, include_in_schema=False)
+def llms_txt_route() -> PlainTextResponse:
+    """Everything an LLM agent needs before crawling the human site (#487)."""
+    return PlainTextResponse(llms_txt())
+
+
+@app.get(WELL_KNOWN_X402_PATH, include_in_schema=False)
+def well_known_x402_route() -> dict[str, Any]:
+    """The x402 fan-out list an indexer fetches first (#487)."""
+    return well_known_x402()
+
+
+@app.get("/robots.txt", include_in_schema=False)
+def robots_txt() -> PlainTextResponse:
+    """#487: stop hiding the paid tools from the only clients that can buy them.
+
+    The blanket ``Disallow: /`` that used to stand here applied to GPTBot,
+    ClaudeBot, PerplexityBot and friends — i.e. exactly the agents a machine
+    buyer runs on. The marketing page and the discovery documents are public
+    now; the private trip tree, the API and user media stay off limits for
+    every agent, which is what the wildcard below says.
+    """
+    return PlainTextResponse(
+        "# AI crawlers may read the public site: an agent has to be able to\n"
+        "# find the paid tools, starting at /llms.txt and /.well-known/x402.\n"
+        "# Private trips (/t/) and user media never.\n"
+        "User-agent: *\n"
+        "Disallow: /t/\n"
+        "Disallow: /api/\n"
+        "Disallow: /media/\n"
+    )
+
+
 # Discovery (#483): an agent's only handle on a paid tool is its resource URL,
 # and the first thing a crawler — or a human clicking the link — does is a plain
 # GET. FastAPI alone answers that with a bare 404, which reads as a dead URL and
@@ -3685,7 +3728,33 @@ def tools_trip_discovery() -> JSONResponse:
     return _tools_wrong_method(ROUTE_TRIP)
 
 
-@app.post(ROUTE_ITINERARY, tags=["tools"])
+#: Declared on every paid POST so an indexer sees the payment answer (#487).
+_TOOL_POST_RESPONSES: dict[int | str, dict[str, Any]] = {
+    402: {
+        "description": (
+            "Unpaid: the x402 offer for this tool, in the PAYMENT-REQUIRED "
+            "header. Retry the same URL with a signed payment."
+        )
+    },
+}
+
+
+def _paid_operation(tier_name: str) -> dict[str, Any]:
+    """OpenAPI extras that make a paid operation registerable (#487).
+
+    x402scan's discovery spec asks for a declared ``402`` plus ``x-payment-info``
+    on each paid operation; ``security: []`` states explicitly that no
+    credential is needed, because the payment *is* the credential.
+    """
+    return {"x-payment-info": payment_info_for(tier_name), "security": []}
+
+
+@app.post(
+    ROUTE_ITINERARY,
+    tags=["tools"],
+    responses=_TOOL_POST_RESPONSES,
+    openapi_extra=_paid_operation("itinerary"),
+)
 def tools_itinerary(brief: ItineraryBrief, request: Request) -> dict[str, Any]:
     """Cheap tier: brief -> day-grouped POI itinerary in markdown (no dates)."""
     try:
@@ -3696,7 +3765,12 @@ def tools_itinerary(brief: ItineraryBrief, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-@app.post(ROUTE_TRIP, tags=["tools"])
+@app.post(
+    ROUTE_TRIP,
+    tags=["tools"],
+    responses=_TOOL_POST_RESPONSES,
+    openapi_extra=_paid_operation("trip"),
+)
 def tools_trip(brief: TripBrief, request: Request) -> dict[str, Any]:
     """Expensive tier: dated brief -> day/block plan + markdown."""
     try:
@@ -3729,39 +3803,6 @@ if STATIC_DIR.is_dir() and (STATIC_DIR / "index.html").is_file():
     # the plain shell, i.e. what shipped before this change.
     _landing = STATIC_DIR / "landing.html"
     _LANDING_HTML = _landing.read_text() if _landing.is_file() else _index_html
-
-    @app.get("/robots.txt", include_in_schema=False)
-    def robots_txt() -> PlainTextResponse:
-        return PlainTextResponse(
-            "User-agent: *\n"
-            "Disallow: /t/\n"
-            "Disallow: /api/\n"
-            "Disallow: /media/\n"
-            "\n"
-            "User-agent: GPTBot\n"
-            "Disallow: /\n"
-            "\n"
-            "User-agent: CCBot\n"
-            "Disallow: /\n"
-            "\n"
-            "User-agent: anthropic-ai\n"
-            "Disallow: /\n"
-            "\n"
-            "User-agent: ClaudeBot\n"
-            "Disallow: /\n"
-            "\n"
-            "User-agent: Google-Extended\n"
-            "Disallow: /\n"
-            "\n"
-            "User-agent: PerplexityBot\n"
-            "Disallow: /\n"
-            "\n"
-            "User-agent: Amazonbot\n"
-            "Disallow: /\n"
-            "\n"
-            "User-agent: Bytespider\n"
-            "Disallow: /\n"
-        )
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def spa(full_path: str, request: Request) -> Response:
