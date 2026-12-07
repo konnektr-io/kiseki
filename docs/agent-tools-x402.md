@@ -100,6 +100,32 @@ from the request: behind Envoy the request arrives as plain HTTP, and a challeng
 advertises `http://` while the buyer called `https://` is a mismatched offer (reported by
 Tallow 2026-11-29 from the live `PAYMENT-REQUIRED` bytes).
 
+## Discovery beyond the endpoint: the site now tells an agent what is for sale
+
+An endpoint-level `402` is necessary but not sufficient. Measured against production on
+2026-12-07: `/` is the human marketing page (18,307 bytes, **zero** occurrences of `agent`,
+`x402`, `USDC` or a price), `/llms.txt` and `/.well-known/x402` answered `404`, the OpenAPI
+operations declared neither a `402` nor a price, and `robots.txt` answered GPTBot, ClaudeBot,
+PerplexityBot and friends with `Disallow: /`. An agent that started at the front door — or a
+registry that listed the root — learned nothing about the tools.
+
+| Surface | Now answers |
+|---|---|
+| `GET /llms.txt` | what Kiseki is, both tiers, prices, how to pay, and links to the machine-readable docs |
+| `GET /.well-known/x402` | `{"version":1,"resources":[both tool URLs],"ownershipProofs":[payTo]}` |
+| `/openapi.json` (paid ops) | declared `402` + `x-payment-info` (fixed USD amount) + `security: []` |
+| `PAYMENT-REQUIRED` | additionally carries the **Bazaar** discovery extension: input method/body type plus the JSON Schema generated from the same pydantic model the route validates |
+| `GET /robots.txt` | AI crawlers may read the public site; `/t/`, `/api/` and `/media/` stay closed |
+
+Every value is generated from `X402_PRICE_ITINERARY` / `X402_PRICE_TRIP`, `X402_PAY_TO`,
+`X402_NETWORK` and `PUBLIC_BASE_URL`; `tests/test_agent_discovery_surface.py` fails if a
+surface drifts from the gate.
+
+The Bazaar extension is not decoration: indexes that follow the x402scan discovery spec mark a
+`402` without an input schema as non-invocable — the URL is listed and skipped as a purchasable
+route. The extension is what makes the endpoint *callable* rather than merely *discovered*.
+`x402[extensions]` (jsonschema + idna) is therefore a runtime extra of the existing dependency.
+
 ## Payment flow
 
 1. Buyer `POST`s the brief without payment → `402` + `PAYMENT-REQUIRED` header

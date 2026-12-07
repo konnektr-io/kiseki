@@ -237,6 +237,180 @@ class TripBrief(BriefFields):
 
 
 # ---------------------------------------------------------------------------
+# Discovery surface (#487) — an agent has to be able to find the offer
+# ---------------------------------------------------------------------------
+# The paid tools were correct at their own URLs and invisible from the front
+# door: ``/`` is the human marketing page, ``/llms.txt`` and
+# ``/.well-known/x402`` were 404, the OpenAPI operations carried no price, and
+# robots.txt answered every AI crawler with ``Disallow: /``. A registry listing
+# cannot cure that — it points at a site that never says anything is for sale.
+#
+# Everything below is generated from the same constants the x402 gate signs, so
+# a price change or a new ``payTo`` moves ``/llms.txt``, ``/.well-known/x402``
+# and the OpenAPI ``x-payment-info`` with it.
+
+LLMS_PATH = "/llms.txt"
+WELL_KNOWN_X402_PATH = "/.well-known/x402"
+
+#: One row per sold tool: the offer text, the example brief and the response
+#: shape all live here, so the discovery documents and the gate cannot drift.
+TOOL_TIERS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "itinerary",
+        "path": ROUTE_ITINERARY,
+        "price": X402_PRICE_ITINERARY,
+        "brief": ItineraryBrief,
+        "summary": (
+            "Cheap tier: a brief -> day-grouped markdown itinerary with real "
+            "places, no dates and no todos"
+        ),
+        "tags": ["travel", "itinerary", "markdown"],
+        "example": {
+            "prompt": "Four days around Reykjavik, waterfalls and hot springs",
+            "region": "Iceland",
+            "days": 4,
+            "pace": "normal",
+        },
+        "output_example": {
+            "markdown": "## Day 1 — City and coast\n- Hallgrimskirkja ...",
+            "title": "Four days in northern Iceland",
+        },
+    },
+    {
+        "name": "trip",
+        "path": ROUTE_TRIP,
+        "price": X402_PRICE_TRIP,
+        "brief": TripBrief,
+        "summary": (
+            "Expensive tier: a dated brief -> day/block plan plus markdown "
+            "(dates, places, pre-trip todos)"
+        ),
+        "tags": ["travel", "trip", "markdown"],
+        "example": {
+            "prompt": "Ski touring around Rogers Pass with two rest days",
+            "region": "British Columbia",
+            "start_date": "2027-02-15",
+            "days": 10,
+            "pace": "normal",
+        },
+        "output_example": {
+            "markdown": "## Day 1 — 15 February\n- Drive to Revelstoke ...",
+            "title": "Rogers Pass, ten days",
+        },
+    },
+)
+
+
+def price_atomic(price: str) -> str:
+    """``"$0.50"`` -> ``"500000"``: USDC base units, the units a 402 carries."""
+    from decimal import Decimal
+
+    clean = price.strip().lstrip("$").replace(",", "")
+    return str(int(Decimal(clean) * Decimal(1_000_000)))
+
+
+def payment_info(price: str) -> dict[str, Any]:
+    """The OpenAPI ``x-payment-info`` block an x402 indexer reads (#487).
+
+    x402scan (docs/DISCOVERY.md) treats OpenAPI as the preferred discovery
+    source and needs, per paid operation, a ``402`` response plus this block
+    with a fixed USD amount. Without it the route is only registerable by hand.
+    """
+    return {
+        "protocols": ["x402"],
+        "price": {
+            "mode": "fixed",
+            "currency": "USD",
+            "amount": price.strip().lstrip("$"),
+        },
+    }
+
+
+def payment_info_for(tier_name: str) -> dict[str, Any]:
+    """``x-payment-info`` for one tool, by name (see :func:`payment_info`)."""
+    tier = next(tier for tier in TOOL_TIERS if tier["name"] == tier_name)
+    return payment_info(tier["price"])
+
+
+def well_known_x402() -> dict[str, Any]:
+    """``/.well-known/x402`` — the fan-out list an indexer fetches first.
+
+    Compatibility shape from the x402scan discovery spec (version 1, absolute
+    resource URLs); ``ownershipProofs`` is the wallet the payments settle to and
+    ``instructions`` says how to actually buy, because the list alone does not.
+    """
+    return {
+        "version": 1,
+        "resources": [public_resource(tier["path"]) for tier in TOOL_TIERS],
+        "ownershipProofs": [X402_PAY_TO] if X402_PAY_TO else [],
+        "instructions": (
+            "Each resource is sold per request over x402 v2 (scheme exact, "
+            f"{X402_NETWORK}, USDC). An unpaid request returns HTTP 402 with "
+            "the terms in the PAYMENT-REQUIRED header; retry the same URL as "
+            "POST with a PAYMENT-SIGNATURE header. No account or API key."
+        ),
+    }
+
+
+def llms_txt() -> str:
+    """``/llms.txt`` — what an agent reads before it crawls a human site."""
+    lines = [
+        "# Kiseki",
+        "",
+        "> Trip documents for crews — and paid, per-request trip generation for",
+        "> autonomous agents.",
+        "",
+        "Kiseki is a web app where a crew plans a trip as one living document.",
+        "Two stateless tools are sold to agents per request over x402 on Base",
+        "mainnet, in USDC. There is no account and no API key: an unpaid request",
+        "answers HTTP 402 with the terms in the PAYMENT-REQUIRED header, and the",
+        "same URL is retried as POST with a signed PAYMENT-SIGNATURE header.",
+        "",
+        "## Paid tools",
+        "",
+    ]
+    for tier in TOOL_TIERS:
+        lines.append(
+            f"- {tier['summary']} — {tier['price']} per request: "
+            f"POST {public_resource(tier['path'])}"
+        )
+    lines += [
+        "",
+        "## Machine-readable",
+        "",
+        f"- OpenAPI: {public_resource(OPENAPI_PATH)}",
+        f"- x402 discovery: {public_resource(WELL_KNOWN_X402_PATH)}",
+        f"- Status, model and prices: {public_resource(ROUTE_STATUS)}",
+        "",
+        "## Notes",
+        "",
+        f"- The human site is {PUBLIC_BASE_URL}/.",
+        "- Trip links under /t/ are private: not indexed, and disallowed to crawlers.",
+        "- Place data authors the document; no place identifiers are returned.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def bazaar_extension(tier: dict[str, Any]) -> dict[str, Any]:
+    """The Bazaar discovery extension for one tool (#487).
+
+    An indexer marks a 402 without an input schema as non-invocable, i.e. it
+    lists the URL and no buyer can call it. The input schema comes from the
+    same pydantic model FastAPI validates against, so it cannot describe a
+    different body than the one the route accepts.
+    """
+    from x402.extensions.bazaar import OutputConfig, declare_discovery_extension
+
+    return declare_discovery_extension(
+        input=tier["example"],
+        input_schema=tier["brief"].model_json_schema(),
+        body_type="json",
+        output=OutputConfig(example=tier["output_example"]),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Readiness
 # ---------------------------------------------------------------------------
 
@@ -820,6 +994,7 @@ def gate_routes() -> dict[str, Any]:
         service_name="kiseki-tools",
         tags=["travel", "itinerary", "markdown"],
         unpaid_response_body=unpaid_challenge,
+        extensions=bazaar_extension(TOOL_TIERS[0]),
     )
     trip = RouteConfig(
         accepts=[
@@ -839,6 +1014,7 @@ def gate_routes() -> dict[str, Any]:
         service_name="kiseki-tools",
         tags=["travel", "trip", "markdown"],
         unpaid_response_body=unpaid_challenge,
+        extensions=bazaar_extension(TOOL_TIERS[1]),
     )
     return {
         f"POST {ROUTE_ITINERARY}": itinerary,

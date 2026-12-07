@@ -115,6 +115,13 @@ HARNESS = textwrap.dedent(
             "scheme": acc.get("scheme"),
             "network": acc.get("network"),
             "amount": acc.get("amount"),
+            "extensions": sorted((offer.get("extensions") or {}).keys()),
+            "bazaar_method": (
+                ((offer.get("extensions") or {}).get("bazaar") or {})
+                .get("info", {})
+                .get("input", {})
+                .get("method")
+            ),
         }
         payload = {
             "x402Version": 2,
@@ -184,6 +191,11 @@ def test_paid_paths_are_discoverable_and_a_paid_get_is_never_settled():
         assert entry["scheme"] == "exact"
         assert entry["network"] == "eip155:8453"
         assert entry["amount"] in ("500000", "2000000")
+
+        # 3b. the challenge advertises HOW to call the tool, not just its price:
+        # an indexer marks a 402 without an input schema as non-invocable (#487).
+        assert entry["extensions"] == ["bazaar"]
+        assert entry["bazaar_method"] == "POST"
 
         # 4. a GET that pays anyway is refused honestly — and never settled
         assert entry["paid_get_status"] == 405
