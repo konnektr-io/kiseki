@@ -3642,7 +3642,9 @@ def strava_trip_import(
 # x402 middleware below protects only these two. The gate is fail-closed — with
 # X402_PAY_TO unset install_payment_gate() does nothing and the handlers answer
 # 503, so no configuration serves the tools for free.
-@app.get(ROUTE_STATUS, tags=["tools"])
+# A free route states that it is public: the audit asks for `security: []`
+# rather than an omission, which is indistinguishable from an unfinished spec.
+@app.get(ROUTE_STATUS, tags=["tools"], openapi_extra={"security": []})
 def tools_status() -> dict[str, Any]:
     """Read-only readiness of the paid tools (no secrets, no prices hidden)."""
     return gate_status()
@@ -3716,13 +3718,23 @@ _TOOL_GET_RESPONSES: dict[int | str, dict[str, Any]] = {
 }
 
 
-@app.get(ROUTE_ITINERARY, tags=["tools"], responses=_TOOL_GET_RESPONSES)
+@app.get(
+    ROUTE_ITINERARY,
+    tags=["tools"],
+    responses=_TOOL_GET_RESPONSES,
+    openapi_extra={"security": []},
+)
 def tools_itinerary_discovery() -> JSONResponse:
     """Discovery only: the itinerary tool is sold per ``POST`` (#483)."""
     return _tools_wrong_method(ROUTE_ITINERARY)
 
 
-@app.get(ROUTE_TRIP, tags=["tools"], responses=_TOOL_GET_RESPONSES)
+@app.get(
+    ROUTE_TRIP,
+    tags=["tools"],
+    responses=_TOOL_GET_RESPONSES,
+    openapi_extra={"security": []},
+)
 def tools_trip_discovery() -> JSONResponse:
     """Discovery only: the trip tool is sold per ``POST`` (#483)."""
     return _tools_wrong_method(ROUTE_TRIP)
