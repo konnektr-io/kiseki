@@ -113,13 +113,18 @@ registry that listed the root — learned nothing about the tools.
 |---|---|
 | `GET /llms.txt` | what Kiseki is, both tiers, prices, how to pay, and links to the machine-readable docs |
 | `GET /.well-known/x402` | `{"version":1,"resources":[both tool URLs],"ownershipProofs":[payTo]}` |
-| `/openapi.json` (paid ops) | declared `402` + `x-payment-info` (fixed USD amount) + `security: []` |
+| `/openapi.json` (paid ops) | declared `402` + `x-payment-info` (fixed USD amount, `protocols: [{"x402": {"scheme": "exact", "network": …}}]`) + `security: []` on the paid POSTs; the free GETs say `security: []` explicitly |
 | `PAYMENT-REQUIRED` | additionally carries the **Bazaar** discovery extension: input method/body type plus the JSON Schema generated from the same pydantic model the route validates |
 | `GET /robots.txt` | AI crawlers may read the public site; `/t/`, `/api/` and `/media/` stay closed |
 
 Every value is generated from `X402_PRICE_ITINERARY` / `X402_PRICE_TRIP`, `X402_PAY_TO`,
 `X402_NETWORK` and `PUBLIC_BASE_URL`; `tests/test_agent_discovery_surface.py` fails if a
 surface drifts from the gate.
+
+`x-payment-info.protocols` is a list of **records**, not strings. The audit tool the index documents
+(`@agentcash/discovery`) types it as `record<string, unknown>[]`; a bare `["x402"]` fails that
+schema, the block silently falls back to legacy parsing, and the price is lost with it — the route
+reads as paid with no price hint. Verified against a fixture spec before and after the fix.
 
 The Bazaar extension is not decoration: indexes that follow the x402scan discovery spec mark a
 `402` without an input schema as non-invocable — the URL is listed and skipped as a purchasable

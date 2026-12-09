@@ -310,19 +310,29 @@ def price_atomic(price: str) -> str:
 
 
 def payment_info(price: str) -> dict[str, Any]:
-    """The OpenAPI ``x-payment-info`` block an x402 indexer reads (#487).
+    """The OpenAPI ``x-payment-info`` block an x402 indexer reads (#487, #489).
 
     x402scan (docs/DISCOVERY.md) treats OpenAPI as the preferred discovery
     source and needs, per paid operation, a ``402`` response plus this block
-    with a fixed USD amount. Without it the route is only registerable by hand.
+    with a fixed USD amount.
+
+    ``protocols`` is a list of **records**, not strings: its validator
+    (``@agentcash/discovery``, the tool the index documents for auditing) types
+    it as ``record<string, unknown>[]``. A bare ``["x402"]`` fails that schema,
+    the whole block then falls back to legacy parsing, and the price is lost
+    with it — the route is still "paid" but with no price hint and no protocol,
+    i.e. an agent cannot budget. ``[{"x402": {...}}]`` parses as ``0.50 USD
+    [x402]``; the scheme/network inside are what a buyer needs next.
     """
     return {
-        "protocols": ["x402"],
         "price": {
             "mode": "fixed",
             "currency": "USD",
             "amount": price.strip().lstrip("$"),
         },
+        "protocols": [
+            {"x402": {"scheme": "exact", "network": X402_NETWORK}},
+        ],
     }
 
 

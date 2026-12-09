@@ -65,7 +65,9 @@ def test_openapi_paid_operations_carry_price_and_a_402():
         assert "402" in operation["responses"], f"{tier['path']} declares no 402"
 
         info = operation["x-payment-info"]
-        assert info["protocols"] == ["x402"]
+        assert info["protocols"] == [
+            {"x402": {"scheme": "exact", "network": tools.X402_NETWORK}}
+        ]
         assert info["price"] == {
             "mode": "fixed",
             "currency": "USD",
@@ -73,6 +75,30 @@ def test_openapi_paid_operations_carry_price_and_a_402():
         }
         # No credential is required: the payment is the credential.
         assert operation["security"] == []
+
+
+def test_protocols_are_records_not_strings():
+    """The index validator types ``protocols`` as ``record<string, unknown>[]``.
+
+    A bare ``["x402"]`` fails that schema, the block falls back to legacy parsing
+    and the price disappears with it — the route reads as paid with no price
+    hint. Pin the shape the validator accepts, not the one the prose suggests.
+    """
+    info = tools.payment_info("$0.50")
+
+    assert isinstance(info["protocols"], list) and info["protocols"]
+    for protocol in info["protocols"]:
+        assert isinstance(protocol, dict) and protocol, "a protocol must be a record"
+    assert list(info["protocols"][0]) == ["x402"]
+    assert info["price"] == {"mode": "fixed", "currency": "USD", "amount": "0.50"}
+
+
+def test_free_tool_routes_declare_public_security():
+    """Free routes say ``security: []``; an omission reads as an unfinished spec."""
+    schema = _openapi()
+
+    for path in ("/api/tools/status", "/api/tools/itinerary", "/api/tools/trip"):
+        assert schema["paths"][path]["get"]["security"] == [], path
 
 
 def test_price_atomic_matches_the_usdc_units():
